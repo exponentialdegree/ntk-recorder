@@ -1,0 +1,79 @@
+name: Prepare the verified Windows preview release
+on:
+  push:
+    branches: [windows-desktop-release]
+    paths: [.github/workflows/promote-windows-preview.yml]
+permissions: {}
+concurrency:
+  group: ntk-windows-preview-release
+  cancel-in-progress: false
+jobs:
+  verify-and-stage:
+    if: github.repository == 'exponentialdegree/ntk-recorder' && github.actor == 'exponentialdegree'
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: exponentialdegree/ntk-recorder
+      BUILD_RUN: '48357695999'
+      TESTED_SHA: 062da3b02710f46dc181bab49705c2776486d9ca
+      ARTIFACT_ID: '16312390977'
+      ARCHIVE_SHA: a60a21b8249548cd878bc9bf7fed69dcc9ab1fdd562035ae2aadbf33486876f2
+      ARTIFACT_Recorder: NTK-Recorder-Windows-x64
+      SETUP: NTK-Recorder-Windows-x64-Setup.exe
+      RELEASE_TAG: v0.1.0-windows-preview.1
+    steps:
+      - name: Verify the successful run and original Windows archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/$BUILD_RUN" > run.json
+          jq -e --arg sha "$TESTED_SHA" --arg repo "$GH_REPO" '.status == "completed" and .conclusion == "success" and .head_sha == $sha and .head_repository.full_name == $repo and .head_branch == "windows-desktop-release" and .event == "pull_request"' run.json >/dev/null
+          gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID" > artifact.json
+          jq -e --arg sha "$TESTED_SHA" --arg digest "sha256:$ARCHIVE_SHA" --argjson run "$BUILD_RUN" --arg name "$ARTIFACT_Recorder" '.name == $name and .expired == false and .digest == $digest and .workflow_run.id == $run and .workflow_run.head_sha == $sha' artifact.json >/dev/null
+          curl --fail --silent --show-error --location --max-time 350 --proto '=https' --proto-redir '=https' -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID/zip" -o windows-artifact.zip
+          printf '%s  %s\n' "$ARCHIVE_SHA" windows-artifact.zip | sha256sum -c
+          python3 - <<'PYVERIFY'
+          import hashlib, os, pathlib, re, struct, zipfile
+          with zipfile.ZipFile('windows-artifact.zip') as z:
+              names = [x for x in z.infolist() if not x.is_dir()]
+              setup = [x for x in names if x.filename.lower().endswith('-setup.exe')]
+              sums = [x for x in names if x.filename.lower().endswith(('.sha256', 'sha256sums.txt'))]
+              assert len(names) == 2 and len(setup) == len(sums) == 1
+              assert 1_000_000 < setup[0].file_size < 1_000_000_000 and sums[0].file_size < 1024
+              expected = z.read(sums[0]).decode('utf-8-sig').split()[0].lower()
+              assert re.fullmatch(r'[a-f0-9]{64}', expected)
+              h = hashlib.sha256()
+              path = pathlib.Path(os.environ['SETUP'])
+              with z.open(setup[0]) as f, path.open('xb') as out:
+                  for part in iter(lambda: f.read(1024 * 1024), b''):
+                      h.update(part)
+                      out.write(part)
+              assert h.hexdigest() == expected
+              with path.open('rb') as f:
+                  assert f.read(2) == b'MZ'
+                  f.seek(0x3c)
+                  f.seek(struct.unpack('<I', f.read(4))[0])
+                  assert f.read(4) == b'PE\x00\x00'
+              pathlib.Path('SHA256SUMS.txt').write_text(f'{expected}  {path.name}\n', encoding='ascii')
+          PYVERIFY
+      - name: Stage only the verified setup and checksum as a draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release already exists; never overwrite it." >&2
+            exit 1
+          fi
+          cat > release-notes.md <<'NOTES'
+          Download the **NTK-Recorder-Windows-x64-Setup.exe** file under Assets, then double-click it and follow the installer. It is intended for 64-bit Windows 10/11. No separate developer tools are required.
+          
+          Windows installation, launch, a valid WAV written to disk, and cleanup passed. WAV works without additional software. MP3 and other compressed formats require FFmpeg. A physical microphone and dragging Mini mode were not tested on the runner.
+          
+          This is an unsigned preview. Windows may show an unrecognized-app warning. Do not run it if you cannot verify the source or if your device policy blocks it. The attached checksum lets you compare your download with the verified file.
+          NOTES
+          gh release create "$RELEASE_TAG" "$SETUP" SHA256SUMS.txt --repo "$GH_REPO" --target "$TESTED_SHA" --draft --prerelease --title 'NTK Recorder · Windows preview 1' --notes-file release-notes.md
+
