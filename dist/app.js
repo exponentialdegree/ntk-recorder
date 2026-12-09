@@ -2,6 +2,9 @@ const $=id=>document.getElementById(id);
 let cfg=null, graph=null, state='idle', isLocal=false, take=null, view='meters', busy=false;
 let elapsed=0,last=0,confirmed=0,blocks=0,seq=0,queue=Promise.resolve(), problem=null, finishAck=null;
 let canvas=$('scope'),paint=canvas.getContext('2d'),lastBand=0,ending=false;
+const desktopShell=window.__NTK_RECORDER_DESKTOP__===true;
+const nativeAction=action=>location.assign(new URL('__desktop/'+action,location.href).href);
+if(desktopShell)document.documentElement.dataset.recorderDesktop='true';
 const loopback=['127.0.0.1','localhost'].includes(location.hostname);
 const showing=s=>state===s;
 const roles=['Lead mic','Translator','Backing vocals','Drums','Instruments'];
@@ -36,11 +39,13 @@ function positionMini(position=miniPosition){
 function closeInline(){
  const el=$('shell');el.classList.remove('is-mini');el.style.removeProperty('left');el.style.removeProperty('top');
  el.removeAttribute('data-mini-mode');dragging=null;
+ if(desktopShell)nativeAction('restore');
  activate(tabBeforeMini);(tabBeforeMini==='recording'?$('mini'):$('miniNav')).focus();
 }
 function openInline(){
  tabBeforeMini=currentPage;activate('recording');
- $('shell').classList.add('is-mini');$('shell').dataset.miniMode='inline';positionMini();$('miniDrag').focus();
+ $('shell').classList.add('is-mini');$('shell').dataset.miniMode=desktopShell?'native':'inline';positionMini();$('miniDrag').focus();
+ if(desktopShell)nativeAction('mini');
 }
 function attachFloating(win){
  const doc=win.document;
@@ -91,6 +96,7 @@ function refreshFloating(t){
  const next=$('status').textContent;if(f.status.textContent!==next)f.status.textContent=next;
 }
 async function openMini(){
+ if(desktopShell){if(!$('shell').classList.contains('is-mini'))openInline();return;}
  if(floating&&!floating.win.closed){floating.win.focus();return}
  if(openingMini||$('shell').classList.contains('is-mini'))return;
  openingMini=true;
@@ -105,6 +111,7 @@ async function openMini(){
 const miniHandle=$('miniDrag'),shell=$('shell');
 miniHandle.addEventListener('pointerdown',e=>{
  if(e.button!==0||!e.isPrimary)return;
+ if(desktopShell){e.preventDefault();nativeAction('drag');return;}
  const r=shell.getBoundingClientRect();
  dragging={id:e.pointerId,dx:e.clientX-r.left,dy:e.clientY-r.top};
  miniHandle.setPointerCapture(e.pointerId);
@@ -116,6 +123,7 @@ for(const k of ['pointerup','pointercancel','lostpointercapture'])miniHandle.add
  if(dragging?.id===e.pointerId)dragging=null;
 });
 miniHandle.addEventListener('keydown',e=>{
+ if(desktopShell)return;
  const steps={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]};
  if(e.key==='Home'){e.preventDefault();positionMini({x:innerWidth,y:0});return}
  const d=steps[e.key];if(!d||!miniPosition)return;
@@ -503,3 +511,12 @@ try{await getStatus();}catch{}
 update();requestAnimationFrame(render);
 if(isLocal){listMics();setStatus(cfg.active?'An interrupted take is still open. Close it to preserve its confirmed WAV and start again.':'Ready. Test your microphone or record a sample directly to disk.');}
 else setStatus('This is the private interface preview. Play the noise demo to try the filters and visualizations. Use the included Windows launcher for microphone recording and direct-to-disk files.');
+
+// Only the native shell invokes this before closing the original WebView.
+if(desktopShell)window.__ntkCloseRecorder=async()=>{
+ try{
+  if(take&&!ending)await stopTake();
+  while(ending)await new Promise(r=>setTimeout(r,70));
+  await killGraph();
+ }finally{nativeAction('close')}
+};
