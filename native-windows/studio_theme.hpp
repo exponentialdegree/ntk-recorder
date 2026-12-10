@@ -13,12 +13,12 @@ inline Palette palette(bool dark, bool highContrast) {
         GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_WINDOWTEXT), GetSysColor(COLOR_WINDOWTEXT),
         GetSysColor(COLOR_WINDOWTEXT), GetSysColor(COLOR_HIGHLIGHT), GetSysColor(COLOR_HIGHLIGHTTEXT),
         GetSysColor(COLOR_HIGHLIGHT), GetSysColor(COLOR_HIGHLIGHTTEXT)};
-    if (dark) return {RGB(17,20,25), RGB(26,32,40), RGB(18,23,29), RGB(55,64,76),
-        RGB(246,245,238), RGB(170,184,194), RGB(169,234,216), RGB(18,41,36),
-        RGB(255,155,131), RGB(54,20,16)};
-    return {RGB(241,245,247), RGB(255,255,255), RGB(230,237,239), RGB(191,204,211),
-        RGB(21,31,40), RGB(69,83,96), RGB(18,102,80), RGB(255,255,255),
-        RGB(174,55,40), RGB(255,255,255)};
+    if (dark) return {RGB(17,20,42), RGB(29,37,67), RGB(21,30,57), RGB(65,77,117),
+        RGB(248,245,255), RGB(186,196,226), RGB(235,204,129), RGB(39,30,17),
+        RGB(121,96,202), RGB(255,255,255)};
+    return {RGB(237,241,252), RGB(248,249,255), RGB(231,236,250), RGB(199,205,227),
+        RGB(23,36,84), RGB(77,91,122), RGB(37,83,197), RGB(255,255,255),
+        RGB(37,75,190), RGB(255,255,255)};
 }
 inline bool systemDark() {
     DWORD v = 1, length = sizeof(v);

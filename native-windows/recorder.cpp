@@ -2,7 +2,9 @@
 #define NOMINMAX
 #include <windows.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <mmsystem.h>
+#include <mmddk.h>
 #include <objbase.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -13,6 +15,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cwchar>
+#include <cwctype>
 #include <filesystem>
 #include <future>
 #include <string>
@@ -23,9 +26,13 @@
 #include "studio_theme.hpp"
 #include "speech_cleanup.hpp"
 #include "cleaned_wave.hpp"
+#include "input_pause.hpp"
+#include "level_desk_meter.hpp"
+#include "live_copy.hpp"
 
 #pragma comment(lib,"winmm.lib")
 #pragma comment(lib,"comctl32.lib")
+#pragma comment(lib,"comdlg32.lib")
 #pragma comment(lib,"shell32.lib")
 #pragma comment(lib,"ole32.lib")
 #pragma comment(lib,"uuid.lib")
@@ -36,7 +43,7 @@
 namespace fs = std::filesystem;
 using byte = uint8_t;
 constexpr wchar_t ClassName[] = L"NTKRecorderNativeWin32";
-enum IDs { Record = 101, Pause, Stop, Settings, Mini, OpenFolder, Listen, MonitorLevel, RecordingLevel, VoicePreset, ThemeSelector, RecordPage, HumFilter, AutoLevel, SaveCleaned };
+enum IDs { Record = 101, Pause, Stop, Settings, Mini, OpenFolder, Listen, MonitorLevel, RecordingLevel, VoicePreset, ThemeSelector, RecordPage, HumFilter, AutoLevel, SaveCleaned, PauseDisconnect, PauseSilence, SilenceWait, MeterStyle, MeterPalette, SaveLiveCopy };
 
 std::wstring displayTime(uint64_t frames, unsigned rate) {
     const auto seconds = (frames / std::max(1u, rate));
@@ -65,6 +72,31 @@ std::wstring micError(MMRESULT error) {
     wchar_t message[MAXERRORLENGTH]{};
     if (waveInGetErrorTextW(error, message, MAXERRORLENGTH) == MMSYSERR_NOERROR) return message;
     return L"Windows audio error " + std::to_wstring(error);
+}
+
+std::wstring inputName(UINT id) {
+    WAVEINCAPSW caps{};
+    if (waveInGetDevCapsW(id,&caps,sizeof(caps)) != MMSYSERR_NOERROR || !caps.szPname[0])
+        return L"Windows input";
+    const std::wstring full(caps.szPname);
+    std::wstring lower=full;
+    for (auto& ch:lower) ch=static_cast<wchar_t>(std::towlower(ch));
+    if (lower.find(L"line in")!=std::wstring::npos || lower.find(L"line-in")!=std::wstring::npos
+            || lower.find(L"line input")!=std::wstring::npos) return L"Line In";
+    if (lower.find(L"microphone")!=std::wstring::npos || lower.find(L"mic ")==0 || lower==L"mic") return L"Microphone";
+    return full; // Do not guess from the signal or classify a generic audio interface as a mic.
+}
+
+// Match the original physical endpoint, never the current Windows default.
+std::wstring inputInterface(HWAVEIN id) {
+    DWORD bytes=0;
+    if (waveInMessage(id,DRV_QUERYDEVICEINTERFACESIZE,reinterpret_cast<DWORD_PTR>(&bytes),0)!=MMSYSERR_NOERROR ||
+        bytes<sizeof(wchar_t) || bytes>32768 || bytes%sizeof(wchar_t)) return {};
+    std::wstring name(bytes/sizeof(wchar_t),L'\0');
+    if (waveInMessage(id,DRV_QUERYDEVICEINTERFACE,reinterpret_cast<DWORD_PTR>(name.data()),bytes)!=MMSYSERR_NOERROR)
+        return {};
+    name.resize(std::wcslen(name.c_str()));
+    return name;
 }
 
 // It uses only a Windows file HANDLE. No embedded browser, server, IPC or IP address.
@@ -220,12 +252,25 @@ class Recorder {
          recordingLabel_ = nullptr, recordingGainWidget_ = nullptr, clippingLabel_ = nullptr,
          voiceButton_ = nullptr, themeButton_ = nullptr, recordPage_ = nullptr, visualLabel_ = nullptr,
          formatLabel_ = nullptr, humButton_ = nullptr, levelButton_ = nullptr, cleanedButton_ = nullptr;
+    HWND pauseDisconnectButton_=nullptr, pauseSilenceButton_=nullptr, silenceWaitButton_=nullptr;
+    ntk::InputPauseGate gate_;
+    ntk::InputPauseGate::Options pauseOptions_;
+    std::wstring originalInterface_;
+    bool drainingInput_=false;
+    ULONGLONG retryInputAt_=0;
+    unsigned gapCount_=0;
+    HWND meterStyleButton_=nullptr, meterPaletteButton_=nullptr, liveCopyButton_=nullptr;
+    std::future<bool> snapshot_;
+    bool choosingSnapshot_=false;
+    ntk::level_desk::Mode meterMode_=ntk::level_desk::Mode::StudioBar;
+    ntk::level_desk::Palette meterPalette_=ntk::level_desk::Palette::Gold;
+    float livePeak_=0;
     ntk::Theme theme_ = ntk::Theme::System;
     ntk::Palette colors_{};
     HBRUSH panelBrush_ = nullptr, inputBrush_ = nullptr;
     bool dark_ = false, contrast_ = false, paletteReady_ = false, voiceFirst_ = true, humFilter_ = true, autoLevel_ = true;
     RECT tray_{}, graph_{}, footer_{}, sidebar_{};
-    std::array<int, 44> history_{};
+
     unsigned themeTick_ = 0;
     std::future<bool> cleanFuture_;
     bool saveCleaned_ = false;
@@ -234,6 +279,7 @@ class Recorder {
     State state_ = State::Idle;
     HWAVEIN device_ = nullptr;
     unsigned rate_ = 48000;
+    std::wstring currentInput_;
     bool closeAfterStop_ = false, settingsOpen_ = false, mini_ = false, writeFailed_ = false;
     unsigned pending_ = 0, monitorGain_ = 35, recordingGain_ = 100, clipHold_ = 0;
     bool listenRequested_ = false;
@@ -268,24 +314,18 @@ class Recorder {
         }
         ntk::roundBox(dc,tray_,22,colors_.panel,colors_.line);
         if (footer_.right > footer_.left) ntk::roundBox(dc,footer_,16,colors_.panel,colors_.line);
-        if (graph_.right > graph_.left) {
-            ntk::roundBox(dc,graph_,14,colors_.inset,colors_.line);
-            const int x=graph_.left+13,y=graph_.bottom-12;
-            const int stride=std::max(2,static_cast<int>((graph_.right-x-12)/history_.size()));
-            for (size_t i=0;i<history_.size();++i) {
-                const int v=history_[i];
-                const int h=std::max(2,static_cast<int>((graph_.bottom-graph_.top-26) * v / 100));
-                const int j=x+static_cast<int>(i)*stride;
-                RECT bar{j,y-h,j+std::max(1,stride-3),y};
-                ntk::rectangle(dc,bar,v>96 ? colors_.coral : v>0 ? colors_.mint : colors_.line);
-            }
+        if(graph_.right>graph_.left) {
+            const auto old=SelectObject(dc,normalFont_);
+            ntk::level_desk::Draw(dc,graph_,livePeak_,meterMode_,meterPalette_,dark_,
+                (state_==State::Running||state_==State::Paused)&&!gate_.inputMissing(),clipHold_!=0);
+            SelectObject(dc,old);
         }
     }
     bool drawButton(const DRAWITEMSTRUCT& d) const {
         if (d.CtlType != ODT_BUTTON) return false;
         const auto id=d.CtlID;
         const bool disabled=(d.itemState&ODS_DISABLED)!=0;
-        const bool isRecord=id==Record && !disabled;
+        const bool isRecord=(id==Record || id==Stop) && !disabled;
         const bool active=!disabled && ((id==VoicePreset && voiceFirst_) || (id==Listen && listenRequested_) ||
             (id==Settings && settingsOpen_) || (id==RecordPage && !settingsOpen_) || (id==HumFilter && humFilter_) || (id==AutoLevel && autoLevel_) || (id==SaveCleaned && saveCleaned_));
         auto bg=isRecord ? colors_.coral : active ? colors_.mint : colors_.inset;
@@ -308,11 +348,19 @@ class Recorder {
         EnableWindow(record_, idle && !folder_.empty());
         EnableWindow(name_, idle);
         EnableWindow(input_, idle);
+        for(auto h:{pauseDisconnectButton_,pauseSilenceButton_,silenceWaitButton_})EnableWindow(h,idle);
         EnableWindow(pause_, state_ == State::Running || state_ == State::Paused);
         EnableWindow(stop_, state_ == State::Running || state_ == State::Paused);
         SetWindowTextW(pause_, state_ == State::Paused ? L"Resume" : L"Pause");
-        SetWindowTextW(stateLabel_, state_ == State::Running ? L"RECORDING"
-            : state_ == State::Paused ? L"PAUSED" : state_ == State::Ending || cleanFuture_.valid() ? L"SAVING" : L"STANDBY");
+        const auto ps=gate_.state();
+        const bool taking=state_==State::Running||state_==State::Paused;
+        const bool waiting=ps==ntk::InputPauseGate::State::AutoSilence||ps==ntk::InputPauseGate::State::AutoDisconnect;
+        SetWindowTextW(pause_,taking&&!gate_.shouldWrite()?L"Resume":L"Pause");
+        auto caption = std::wstring(!taking?(state_==State::Ending||cleanFuture_.valid()?L"Saving":L"Standby")
+            : ps==ntk::InputPauseGate::State::Manual ? L"Paused manually"
+            : waiting ? L"Waiting for input" : gate_.inputMissing() ? L"Signal lost" : L"Recording");
+        if (taking&&!currentInput_.empty()) caption=currentInput_+L"  |  "+caption;
+        SetWindowTextW(stateLabel_,caption.c_str());
     }
     HWND widget(const wchar_t* cls, const wchar_t* text, DWORD style, int id = 0, HFONT font = nullptr, DWORD ex = 0) {
         auto child = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 1, 1, window_,
@@ -375,14 +423,103 @@ class Recorder {
         if (closeAfterStop_ && !cleanFuture_.valid()) DestroyWindow(window_);
     }
     void stop() {
-        if (!device_ || state_ == State::Ending || state_ == State::Idle) return;
+        if (state_ == State::Ending || state_ == State::Idle) return;
         state_ = State::Ending;
         monitor_.close();
         updateState();
-        if (waveInReset(device_) != MMSYSERR_NOERROR) {
+        if (device_ && waveInReset(device_) != MMSYSERR_NOERROR) {
             status(L"Windows could not stop the microphone yet. Waiting for its audio packets.");
         }
         finishIfReady();
+    }
+    void logGap(const char* event) {
+        auto path=take_.name(); if(path.empty())return;
+        path.replace_extension(L".input-events.csv");
+        ntk::CleanupFile f(CreateFileW(path.c_str(),FILE_APPEND_DATA,FILE_SHARE_READ,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr));
+        LARGE_INTEGER size{};
+        if(!f||!GetFileSizeEx(f.get(),&size))return;
+        if(size.QuadPart==0) {
+            const std::string header="position_frames,sample_rate,event\r\n";
+            if(!f.write(header.data(),static_cast<DWORD>(header.size())))return;
+        }
+        const auto record=std::to_string(take_.size()/2u)+","+std::to_string(rate_)+","+event+"\r\n";
+        if(f.write(record.data(),static_cast<DWORD>(record.size())))FlushFileBuffers(f.get());
+    }
+    void saveSnapshot() {
+        if(choosingSnapshot_||snapshot_.valid()||!take_.size()||(state_!=State::Running&&state_!=State::Paused)) return;
+        const auto original=take_.name();
+        const auto bytes=take_.size(), rate=rate_;
+        auto suggestion=original.stem().wstring()+L"-Live.wav";
+        std::array<wchar_t,32768> filename{};
+        std::copy(suggestion.begin(),suggestion.end(),filename.begin());
+        OPENFILENAMEW opts{};
+        opts.lStructSize=sizeof(opts);opts.hwndOwner=window_;opts.lpstrFile=filename.data();opts.nMaxFile=static_cast<DWORD>(filename.size());
+        opts.lpstrFilter=L"WAV audio (*.wav)\0*.wav\0\0";opts.lpstrDefExt=L"wav";
+        const auto initial=original.parent_path();opts.lpstrInitialDir=initial.c_str();
+        opts.Flags=OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
+        choosingSnapshot_=true;const auto ok=GetSaveFileNameW(&opts);choosingSnapshot_=false;
+        if(!ok)return;
+        try {
+            snapshot_=std::async(std::launch::async,[original,target=fs::path(filename.data()),rate,bytes]{
+                try{return ntk::liveCopy(original,target,rate,bytes);}catch(...){return false;}
+            });
+            status(L"Saving a live copy. Your take stays open.");
+        } catch(...) {status(L"Could not start the live copy. Your take is unchanged.");}
+    }
+    void gateEvents(ntk::InputPauseGate::Events flags) {
+        using G=ntk::InputPauseGate;
+        if (flags & G::InputLost) {
+            ++gapCount_;
+            logGap("input_lost");
+            status(L"Input gap "+std::to_wstring(gapCount_)+L" at "+displayTime(take_.size()/2u,rate_)+L". Waiting for the original device.");
+        } else if (flags & G::SilenceBegan) {
+            logGap("silence_began");
+            status(gate_.shouldWrite()?L"Input is silent. The current take is still recording."
+                :L"Auto Pause: waiting for the sound to return.");
+        }
+        if(flags&G::InputRestored)logGap("input_restored");
+        if(flags&G::SilenceEnded)logGap("silence_ended");
+        if (flags & (G::InputRestored|G::AutoResumed|G::SilenceEnded))
+            status(gate_.shouldWrite()?L"Input restored. Continuing the same take.":L"Input restored. Still paused.");
+        if (flags) updateState();
+    }
+    void disconnectInput(ULONGLONG now) {
+        gateEvents(gate_.inputLost(now));
+        if (device_&&!drainingInput_) { drainingInput_=true; waveInReset(device_); }
+        retryInputAt_=now+1000;
+    }
+    bool setupBuffers() {
+        for(auto& c:chunks_) {
+            c.header=WAVEHDR{};
+            c.header.lpData=reinterpret_cast<LPSTR>(c.samples.data());
+            c.header.dwBufferLength=sizeof(c.samples);
+            if(waveInPrepareHeader(device_,&c.header,sizeof(c.header))!=MMSYSERR_NOERROR) return false;
+            c.prepared=true;
+            if(waveInAddBuffer(device_,&c.header,sizeof(c.header))!=MMSYSERR_NOERROR) return false;
+            c.queued=true; ++pending_;
+        }
+        return waveInStart(device_)==MMSYSERR_NOERROR;
+    }
+    void retryInput(ULONGLONG now) {
+        if (state_!=State::Running&&state_!=State::Paused) return;
+        if (drainingInput_&&device_&&!pending_) {
+            for(auto& c:chunks_) if(c.prepared) {
+                if(waveInUnprepareHeader(device_,&c.header,sizeof(c.header))!=MMSYSERR_NOERROR) return;
+                c.prepared=false;
+            }
+            if(waveInClose(device_)!=MMSYSERR_NOERROR) return;
+            device_=nullptr; drainingInput_=false;
+        }
+        if (device_||originalInterface_.empty()||now<retryInputAt_) return;
+        retryInputAt_=now+1000;
+        for(UINT id=0;id<waveInGetNumDevs();++id) {
+            if(inputInterface(reinterpret_cast<HWAVEIN>(static_cast<UINT_PTR>(id)))!=originalInterface_) continue;
+            WAVEFORMATEX spec{WAVE_FORMAT_PCM,1,rate_,rate_*2,2,16,0};
+            if(waveInOpen(&device_,id,&spec,reinterpret_cast<DWORD_PTR>(window_),0,CALLBACK_WINDOW)!=MMSYSERR_NOERROR) {device_=nullptr;return;}
+            if(inputInterface(device_)!=originalInterface_||!setupBuffers()) {disconnectInput(now);return;}
+            gate_.inputRestored(now);
+            return;
+        }
     }
     void capture(WPARAM input, WAVEHDR* header) {
         if (!device_ || reinterpret_cast<HWAVEIN>(input) != device_ || !header) return;
@@ -391,7 +528,16 @@ class Recorder {
         iter->queued = false;
         --pending_;
         const auto length = std::min<DWORD>(header->dwBytesRecorded, header->dwBufferLength) & ~1u;
-        if (length && !writeFailed_) {
+        const bool taking=state_==State::Running||state_==State::Paused;
+        const auto now=GetTickCount64();
+        if(length&&taking&&!drainingInput_) {
+            int raw=0;
+            for(unsigned i=0;i<length/2u;++i) raw=(std::max)(raw,std::abs(static_cast<int>(iter->samples[i])));
+            gateEvents(gate_.observeSignal(now,raw?20.0*std::log10(raw/32768.0):-120.0));
+            peak_=(std::max)(peak_,raw);
+        }
+        if (length && !writeFailed_ && !drainingInput_ &&
+            (state_==State::Ending ? gate_.mayWriteBuffer() : taking&&gate_.mayWriteBuffer())) {
             for (unsigned i = 0; i < length / 2u; ++i) {
                 const auto edited = ntk::recordingSample(iter->samples[i],recordingGain_);
                 iter->samples[i] = edited.value;
@@ -409,14 +555,13 @@ class Recorder {
                     && !monitor_.offer(iter->samples.data(),length/2u,monitorGain_,voiceFirst_,humFilter_,autoLevel_)) monitorUnavailable();
             }
         }
-        if (state_ == State::Running || state_ == State::Paused) {
+        if (taking && !drainingInput_ && state_!=State::Ending) {
             header->dwBytesRecorded = 0;
             if (waveInAddBuffer(device_, header, sizeof(WAVEHDR)) == MMSYSERR_NOERROR) {
                 iter->queued = true;
                 ++pending_;
             } else {
-                status(L"The microphone disconnected or Windows could not queue more audio.");
-                stop();
+                disconnectInput(now);
             }
         }
         finishIfReady();
@@ -445,30 +590,34 @@ class Recorder {
             status(L"Could not create a new WAV. Check the recording folder and free disk space.");
             return;
         }
+        UINT activeId = inputDevice;
+        if (waveInGetID(device_, &activeId) != MMSYSERR_NOERROR) activeId = inputDevice;
+        currentInput_ = inputName(activeId);
+        originalInterface_=inputInterface(device_);
+        if(originalInterface_.empty()&&activeId!=WAVE_MAPPER)
+            originalInterface_=inputInterface(reinterpret_cast<HWAVEIN>(static_cast<UINT_PTR>(activeId)));
+        gate_.reset(GetTickCount64(),pauseOptions_);
+        gapCount_=0;drainingInput_=false;retryInputAt_=0;
         state_ = State::Running; writeFailed_ = false; clipHold_ = 0;
-        history_.fill(0); peak_=0;
+        livePeak_=0; peak_=0;
         SetWindowTextW(elapsed_, L"00:00:00"); updateState();
-        for (auto& c : chunks_) {
-            c.header = WAVEHDR{};
-            c.header.lpData = reinterpret_cast<LPSTR>(c.samples.data());
-            c.header.dwBufferLength = sizeof(c.samples);
-            if (waveInPrepareHeader(device_, &c.header, sizeof(c.header)) != MMSYSERR_NOERROR) { stop(); return; }
-            c.prepared = true;
-            if (waveInAddBuffer(device_, &c.header, sizeof(c.header)) != MMSYSERR_NOERROR) { stop(); return; }
-            c.queued = true; ++pending_;
-        }
-        if (waveInStart(device_) != MMSYSERR_NOERROR) { stop(); return; }
+        if (!setupBuffers()) { stop(); return; }
         status(L"Recording mono PCM directly to " + take_.name().filename().wstring());
         if (listenRequested_ && !monitor_.open(rate_)) monitorUnavailable();
     }
     void pause() {
-        if (state_ == State::Running) {
-            if (waveInStop(device_) == MMSYSERR_NOERROR) {
-                state_ = State::Paused; monitor_.close(); status(L"Paused. Written audio remains in the WAV.");
-            }
-        } else if (state_ == State::Paused && waveInStart(device_) == MMSYSERR_NOERROR) {
-            state_ = State::Running; status(L"Recording resumed.");
-            if (listenRequested_ && !monitor_.open(rate_)) monitorUnavailable();
+        if(state_!=State::Running&&state_!=State::Paused) return;
+        const auto now=GetTickCount64();
+        using S=ntk::InputPauseGate::State;
+        if(gate_.state()==S::Manual) {
+            gateEvents(gate_.manualResume(now));state_=State::Running;
+            status(gate_.inputMissing()?L"Waiting for the original input.":L"Recording resumed.");
+        } else if(gate_.state()!=S::Recording) {
+            gate_.resumeOverride(now);state_=State::Running;
+            status(gate_.inputMissing()?L"Take open. Waiting for the original input.":L"Recording resumed manually.");
+        } else {
+            gateEvents(gate_.manualPause(now));state_=State::Paused;
+            status(L"Paused manually. Press Resume to continue.");
         }
         updateState();
     }
@@ -492,9 +641,9 @@ public:
                 CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
         };
         normalFont_ = font(16, FW_NORMAL); headingFont_ = font(33, FW_SEMIBOLD); clockFont_ = font(51, FW_SEMIBOLD);
-        brand_ = widget(L"STATIC", L"NTK RECORDER   /   CHURCH AUDIO WORKSPACE", 0);
-        title_ = widget(L"STATIC", L"Ready for the service.", 0, 0, headingFont_);
-        subtitle_ = widget(L"STATIC", L"Record your church feed. Use headphones to check what comes in.", 0);
+        brand_ = widget(L"STATIC", L"NTK RECORDER", 0);
+        title_ = widget(L"STATIC", L"Level Desk", 0, 0, headingFont_);
+        subtitle_ = widget(L"STATIC", L"Live input level", 0);
         stateLabel_ = widget(L"STATIC", L"STANDBY", 0);
         elapsed_ = widget(L"STATIC", L"00:00:00", 0, 0, clockFont_);
         record_ = widget(L"BUTTON", L"Record", WS_TABSTOP | BS_OWNERDRAW, Record);
@@ -509,7 +658,13 @@ public:
         humButton_ = widget(L"BUTTON", L"Hum filter: On", WS_TABSTOP | BS_OWNERDRAW, HumFilter);
         levelButton_ = widget(L"BUTTON", L"Auto level: On", WS_TABSTOP | BS_OWNERDRAW, AutoLevel);
         cleanedButton_ = widget(L"BUTTON", L"Save cleaned copy: Off", WS_TABSTOP | BS_OWNERDRAW, SaveCleaned);
-        visualLabel_ = widget(L"STATIC", L"INPUT LEVEL HISTORY", SS_LEFT);
+        pauseDisconnectButton_=widget(L"BUTTON",L"Auto disconnect: Off",WS_TABSTOP|BS_OWNERDRAW,PauseDisconnect);
+        pauseSilenceButton_=widget(L"BUTTON",L"Auto silence: Off",WS_TABSTOP|BS_OWNERDRAW,PauseSilence);
+        silenceWaitButton_=widget(L"BUTTON",L"Silence wait: 3 s",WS_TABSTOP|BS_OWNERDRAW,SilenceWait);
+        meterStyleButton_=widget(L"BUTTON",L"Meter: Studio Bar",WS_TABSTOP|BS_OWNERDRAW,MeterStyle);
+        meterPaletteButton_=widget(L"BUTTON",L"Palette: Gold",WS_TABSTOP|BS_OWNERDRAW,MeterPalette);
+        liveCopyButton_=widget(L"BUTTON",L"Save live copy",WS_TABSTOP|BS_OWNERDRAW,SaveLiveCopy);
+        visualLabel_ = widget(L"STATIC", L"LIVE INPUT LEVEL", SS_LEFT);
         formatLabel_ = widget(L"STATIC", L"WAV   /   ORIGINAL", SS_RIGHT);
         label_ = widget(L"STATIC", L"Take name", 0);
         name_ = widget(L"EDIT", L"Voice take", WS_TABSTOP | ES_AUTOHSCROLL, 0, nullptr, WS_EX_CLIENTEDGE);
@@ -546,50 +701,50 @@ public:
     }
     void layout() {
         if (!elapsed_) return;
-        RECT client{}; GetClientRect(window_, &client);
-        const int w=std::max(480,static_cast<int>(client.right));
+        RECT screen{}; GetClientRect(window_,&screen);
+        const int w=static_cast<int>(screen.right), p=mini_?14:20, q=w-p;
+        const int width=q-p, half=(width-8)/2;
+        const bool options=!mini_&&settingsOpen_;
+        const bool studio=!mini_&&!options;
         auto move=[](HWND h,int x,int y,int dx,int dy){if(h) MoveWindow(h,x,y,std::max(1,dx),dy,TRUE);};
-        auto show=[](HWND h,bool visible){if(h) ShowWindow(h,visible?SW_SHOW:SW_HIDE);};
-        const bool wide=!mini_ && w>=790;
-        const bool showSettings=!mini_&&settingsOpen_;
-        const int left=wide?188:24, pad=mini_?14:left+16, right=w-(mini_?14:24);
-        const int full=right-pad;
-        sidebar_=wide?RECT{0,64,164,client.bottom}:RECT{};
-        tray_=mini_?RECT{7,7,w-7,275}:RECT{left,153,w-19,516};
-        graph_=mini_?RECT{}:RECT{pad,268,right,383};
-        footer_=mini_?RECT{}:RECT{left,529,w-19,showSettings?706:640};
-        for (auto h:{brand_,title_,subtitle_,folderLabel_,folderButton_,settings_,visualLabel_,formatLabel_}) show(h,!mini_);
-        show(recordPage_,wide);
-        for(auto h:{label_,name_,inputLabel_,input_,themeButton_,humButton_,levelButton_,cleanedButton_}) show(h,showSettings);
-        show(meter_,mini_); show(warning_,!mini_);
-        move(brand_,24,20,w-190,27); move(miniButton_,mini_?right-101:w-135,mini_?82:14,101,38);
-        move(settings_,wide?12:w-248,wide?130:14,101,38);move(recordPage_,12,80,140,38);
-        move(title_,left,77,w-left-24,50); move(subtitle_,left,124,w-left-24,25);
-        int top=mini_?17:169;
-        move(stateLabel_,pad,top,full-134,23); move(elapsed_,pad,top+26,full-105,62);
-        move(formatLabel_,right-180,top,180,22);
-        int buttons=mini_?82:top+48;
-        int btnX=mini_?pad:right-309;
-        move(record_,btnX,buttons,91,38);move(pause_,btnX+99,buttons,80,38);move(stop_,btnX+187,buttons,117,38);
-        if(!mini_) move(visualLabel_,pad,246,full,22);
-        else move(meter_,pad,126,full,12);
-        const int gains=mini_?149:394;
-        move(recordingLabel_,pad,gains,162,22); move(recordingGainWidget_,pad+164,gains-2,full-248,26);
-        move(clippingLabel_,right-81,gains,81,22);
-        move(gainLabel_,pad,gains+33,162,22);move(gain_,pad+164,gains+30,full-164,28);
-        move(listen_,pad,gains+64,142,34);move(voiceButton_,pad+153,gains+64,145,34);
-        move(warning_,pad+310,gains+64,full-310,39);
-        move(status_,pad,mini_?251:544,full,42);
-        if(!mini_) {
-            move(folderLabel_,pad,600,full-181,31); move(folderButton_,right-179,590,179,38);
-            if(showSettings) {
-                move(label_,pad,642,83,22);move(name_,pad+88,636,std::max(75,full-419),30);
-                move(inputLabel_,pad,674,83,23);move(input_,pad+88,669,std::max(84,full-396),168);
-                move(themeButton_,right-144,635,144,30);
-                move(cleanedButton_,right-322,635,170,30);
-                move(humButton_,right-293,670,142,30);
-                move(levelButton_,right-144,670,144,30);
-            }
+        auto show=[](HWND h,bool y){if(h) ShowWindow(h,y?SW_SHOW:SW_HIDE);};
+        sidebar_={};
+        tray_={p-5,mini_?6:49,q+5,mini_?241:290};
+        graph_={p+8,mini_?111:140,q-8,mini_?221:239};
+        footer_=mini_ ? RECT{} : RECT{p-5,347,q+5,options?663:628};
+        for(auto h:{brand_,settings_}) show(h,!mini_);
+        show(folderButton_,studio);show(liveCopyButton_,!options);show(meterStyleButton_,studio);show(meterPaletteButton_,studio);
+        show(visualLabel_,false);show(clippingLabel_,false);
+        for(auto h:{title_,subtitle_,recordPage_,folderLabel_,formatLabel_,meter_,warning_}) show(h,false);
+        for(auto h:{label_,name_,inputLabel_,input_,themeButton_,humButton_,levelButton_,cleanedButton_,pauseDisconnectButton_,pauseSilenceButton_,silenceWaitButton_})show(h,options);
+        for(auto h:{recordingLabel_,recordingGainWidget_,gainLabel_,gain_,listen_,voiceButton_})show(h,studio);
+        move(brand_,p,16,width-110,24); move(settings_,q-100,8,100,34);
+        const int statusTop=mini_?17:64;
+        move(stateLabel_,p+8,statusTop,width-16,25);
+        move(elapsed_,p+8,statusTop+28,width-16,60);
+        move(visualLabel_,p+8,mini_?110:140,width-113,20);
+        move(clippingLabel_,q-99,mini_?110:140,91,20);
+        const int transport=mini_?249:300, third=(width-16)/3;
+        move(record_,p,transport,third,42);
+        move(pause_,p+third+8,transport,third,42);
+        move(stop_,p+2*(third+8),transport,width-2*(third+8),42);
+        move(status_,p+5,mini_?300:362,width-10,43);
+        move(miniButton_,q-106,mini_?354:635,106,37);
+        move(folderButton_,p,635,width-114,37);
+        move(liveCopyButton_,p,mini_?354:592,mini_?width-114:half,36);
+        if(studio) {
+            move(recordingLabel_,p+8,421,half-8,22);move(gainLabel_,p+half+12,421,half-8,22);
+            move(recordingGainWidget_,p+8,446,half-8,29);move(gain_,p+half+12,446,half-8,29);
+            move(listen_,p+8,492,half-8,34);move(voiceButton_,p+half+12,492,half-8,34);
+            move(meterStyleButton_,p+8,550,half-8,35);move(meterPaletteButton_,p+half+12,550,half-8,35);
+        }
+        if(options) {
+            move(inputLabel_,p+8,414,95,22);move(input_,p+107,408,width-115,165);
+            move(label_,p+8,454,95,23);move(name_,p+107,450,width-115,31);
+            move(themeButton_,p+8,494,half-8,34);move(cleanedButton_,p+half+12,494,half-8,34);
+            move(humButton_,p+8,536,half-8,34);move(levelButton_,p+half+12,536,half-8,34);
+            move(pauseDisconnectButton_,p+8,578,half-8,34);move(pauseSilenceButton_,p+half+12,578,half-8,34);
+            move(silenceWaitButton_,p+8,617,half-8,30);
         }
         InvalidateRect(window_,nullptr,TRUE);
     }
@@ -614,6 +769,38 @@ public:
             saveCleaned_=!saveCleaned_;
             SetWindowTextW(cleanedButton_,saveCleaned_?L"Save cleaned copy: On":L"Save cleaned copy: Off");
             InvalidateRect(cleanedButton_,nullptr,TRUE); break;
+        case SaveLiveCopy: saveSnapshot();break;
+        case MeterStyle: case MeterPalette: {
+            const bool meter=id==MeterStyle;
+            const auto button=meter?meterStyleButton_:meterPaletteButton_;
+            const auto names=meter?ntk::level_desk::ModeNames:ntk::level_desk::PaletteNames;
+            const auto current=meter?static_cast<unsigned>(meterMode_):static_cast<unsigned>(meterPalette_);
+            if(const auto menu=CreatePopupMenu()) {
+                for(unsigned i=0;i<6;++i) AppendMenuW(menu,MF_STRING|(i==current?MF_CHECKED:0),i+1,names[i]);
+                RECT r{};GetWindowRect(button,&r);
+                const auto selected=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,r.left,r.bottom,0,window_,nullptr);
+                DestroyMenu(menu);
+                if(selected>=1&&selected<=6) {
+                    if(meter)meterMode_=static_cast<ntk::level_desk::Mode>(selected-1);
+                    else meterPalette_=static_cast<ntk::level_desk::Palette>(selected-1);
+                    SetWindowTextW(button,(std::wstring(meter?L"Meter: ":L"Palette: ")+names[selected-1]).c_str());
+                    InvalidateRect(window_,&graph_,FALSE);
+                }
+            }
+            break;
+        }
+        case PauseDisconnect:
+            if(state_!=State::Idle)break;
+            pauseOptions_.pauseOnDisconnect=!pauseOptions_.pauseOnDisconnect;
+            SetWindowTextW(pauseDisconnectButton_,pauseOptions_.pauseOnDisconnect?L"Auto disconnect: On":L"Auto disconnect: Off");break;
+        case PauseSilence:
+            if(state_!=State::Idle)break;
+            pauseOptions_.pauseOnSilence=!pauseOptions_.pauseOnSilence;
+            SetWindowTextW(pauseSilenceButton_,pauseOptions_.pauseOnSilence?L"Auto silence: On":L"Auto silence: Off");break;
+        case SilenceWait:
+            if(state_!=State::Idle)break;
+            pauseOptions_.silenceMs=pauseOptions_.silenceMs==3000?5000:pauseOptions_.silenceMs==5000?10000:3000;
+            SetWindowTextW(silenceWaitButton_,(L"Silence wait: "+std::to_wstring(pauseOptions_.silenceMs/1000)+L" s").c_str());break;
         case ThemeSelector:
             theme_=static_cast<ntk::Theme>((static_cast<DWORD>(theme_)+1)%3);
             ntk::saveTheme(theme_); refreshTheme(true); break;
@@ -634,12 +821,12 @@ public:
             mini_ = !mini_;
             if (mini_) {
                 GetWindowRect(window_, &restore_);
-                SetWindowPos(window_, HWND_TOPMOST, restore_.left, restore_.top, 540, 335, SWP_SHOWWINDOW);
+                SetWindowPos(window_, HWND_TOPMOST, restore_.left, restore_.top, 338, 438, SWP_SHOWWINDOW);
                 SetWindowTextW(miniButton_, L"Expand"); SetWindowTextW(window_, L"NTK Recorder \x00b7 Mini");
             } else {
                 SetWindowPos(window_,HWND_NOTOPMOST,restore_.left,restore_.top,restore_.right-restore_.left,
                     restore_.bottom-restore_.top,SWP_SHOWWINDOW);
-                SetWindowTextW(miniButton_,L"Mini mode"); SetWindowTextW(window_, L"NTK Recorder Native");
+                SetWindowTextW(miniButton_,L"Mini mode"); SetWindowTextW(window_, L"NTK Recorder");
             }
             layout(); break;
         default: break;
@@ -670,7 +857,7 @@ public:
         }
         case WM_GETMINMAXINFO: {
             auto* minmax = reinterpret_cast<MINMAXINFO*>(l);
-            minmax->ptMinTrackSize = mini_ ? POINT{510,325} : POINT{640,750};
+            minmax->ptMinTrackSize = mini_ ? POINT{320,438} : POINT{435,736};
             return 0;
         }
         case WM_COMMAND: if (HIWORD(w) == BN_CLICKED) command(LOWORD(w)); return 0;
@@ -680,11 +867,19 @@ public:
             else if (reinterpret_cast<HWND>(l) == recordingGainWidget_) readRecordingLevel();
             return 0;
         case WM_TIMER: {
-            const auto value = static_cast<int>((peak_ * 100.0) / 32768.0);
-            SendMessageW(meter_,PBM_SETPOS,value,0);
-            std::move(history_.begin()+1,history_.end(),history_.begin());
-            history_.back()=std::clamp(value,0,100);
-            if (!mini_) InvalidateRect(window_,&graph_,FALSE);
+            if(state_==State::Running||state_==State::Paused) {
+                const auto now=GetTickCount64();
+                const auto events=gate_.tick(now);
+                gateEvents(events);
+                if((events&ntk::InputPauseGate::InputLost)&&device_&&!originalInterface_.empty())disconnectInput(now);
+                retryInput(now);
+            }
+            if(snapshot_.valid()&&snapshot_.wait_for(std::chrono::seconds(0))==std::future_status::ready)
+                status(snapshot_.get()?L"Live copy saved.":L"Live copy failed or already exists. Your original is unchanged.");
+            EnableWindow(liveCopyButton_,!snapshot_.valid()&&!choosingSnapshot_&&take_.size()&&
+                (state_==State::Running||state_==State::Paused));
+            livePeak_=static_cast<float>(peak_)/32768.f;
+            InvalidateRect(window_,&graph_,FALSE);
             peak_ = 0;
             if (++themeTick_ >= 12) { themeTick_=0; if (theme_ == ntk::Theme::System) refreshTheme(); }
             SetWindowTextW(clippingLabel_,clipHold_ ? L"CLIPPING" : L"");
@@ -730,6 +925,20 @@ int selfTest(const fs::path& directory) {
     if (!f.finish()) return 5;
     return 0;
 }
+int snapshotSelfTest(const fs::path& directory) {
+    DiskTake f;
+    if(!f.start(directory,L"Live take",48000))return 30;
+    std::array<std::int16_t,480> block{};block.fill(1234);
+    if(!f.append(block.data(),960))return 31;
+    const auto copied=f.size();
+    block.fill(5678);
+    if(!f.append(block.data(),960))return 32;
+    const auto target=directory/L"Snapshot.wav";
+    if(!ntk::liveCopy(f.name(),target,48000,copied))return 33;
+    if(ntk::liveCopy(f.name(),target,48000,copied))return 34;
+    if(!f.append(block.data(),960)||!f.finish())return 35;
+    return 0;
+}
 int cleanupSelfTest(const fs::path& directory) {
     if (selfTest(directory) != 0) return 10;
     for (const auto& entry : fs::directory_iterator(directory)) {
@@ -744,6 +953,10 @@ int cleanupSelfTest(const fs::path& directory) {
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show) {
     int argc=0;
     if (auto argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+        if (argc == 3 && std::wstring_view(argv[1]) == L"--self-test-snapshot") {
+            const fs::path folder(argv[2]);LocalFree(argv);
+            try {return snapshotSelfTest(folder);}catch(...){return 36;}
+        }
         if (argc == 3 && std::wstring_view(argv[1]) == L"--self-test-cleanup") {
             const fs::path folder(argv[2]);
             LocalFree(argv);
@@ -765,8 +978,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show) {
     cls.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(101));
     cls.hbrBackground=reinterpret_cast<HBRUSH>(COLOR_WINDOW+1);
     if (!RegisterClassW(&cls)) return 1;
-    auto window=CreateWindowExW(0,ClassName,L"NTK Recorder Native",WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT,CW_USEDEFAULT,920,790,nullptr,nullptr,instance,&app);
+    auto window=CreateWindowExW(0,ClassName,L"NTK Recorder",WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT,CW_USEDEFAULT,478,770,nullptr,nullptr,instance,&app);
     if (!window) return 2;
     ShowWindow(window,show); UpdateWindow(window);
     MSG message{};

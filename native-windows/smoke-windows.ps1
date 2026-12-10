@@ -26,13 +26,18 @@ if ($cleanRun.ExitCode -ne 0) { throw "Cleaned WAV test exited with $($cleanRun.
 python -c "import sys,pathlib,wave,struct; p=pathlib.Path(sys.argv[1]); raw=list(p.glob('Road-Test-Session_*.wav')); c=list(p.glob('Processed test.wav')); assert len(raw)==len(c)==1 and not list(p.glob('*.partial')); r=wave.open(str(raw[0])); w=wave.open(str(c[0])); assert r.getparams()==w.getparams(); assert r.readframes(4800)==struct.pack('<h',1234)*4800; assert w.readframes(4800)!=struct.pack('<h',1234)*4800" $cleanDir
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host 'Verified optional cleaned copy is separate and preserves the original WAV.'
+$snapDir = Join-Path $base 'Live snapshot audio'
+$snapRun = Start-Process -FilePath $singleExe -ArgumentList "--self-test-snapshot `"$snapDir`"" -WorkingDirectory $base -Wait -PassThru
+if ($snapRun.ExitCode -ne 0) { throw "Live snapshot test exited with $($snapRun.ExitCode)." }
+python -c "import sys,pathlib,wave,struct; p=pathlib.Path(sys.argv[1]); a=wave.open(str(next(p.glob('Live-take*.wav')))); b=wave.open(str(p/'Snapshot.wav')); assert a.getnframes()==1440 and b.getnframes()==480; assert a.readframes(480)==b.readframes(480)==struct.pack('<h',1234)*480; assert not list(p.glob('*.partial'))" $snapDir
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $gui = Start-Process -FilePath $singleExe -WorkingDirectory $base -PassThru
 try {
   $visible = $false
   for ($i=0; $i -lt 50; $i++) {
     $gui.Refresh()
     if ($gui.HasExited) { throw 'Native app exited before it opened a window.' }
-    if ($gui.MainWindowHandle -ne 0 -and $gui.MainWindowTitle -eq 'NTK Recorder Native') { $visible=$true; break }
+    if ($gui.MainWindowHandle -ne 0 -and $gui.MainWindowTitle -eq 'NTK Recorder') { $visible=$true; break }
     Start-Sleep -Milliseconds 200
   }
   if (-not $visible) { throw 'The native window did not open.' }
@@ -60,6 +65,14 @@ public static class RecorderStudioCheck {
     }, IntPtr.Zero);
     return found;
   }
+  [StructLayout(LayoutKind.Sequential)] private struct Box { public int L,T,R,B; }
+  [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr h,out Box r);
+  public static bool Portrait(IntPtr hwnd) {
+    Box b; return GetWindowRect(hwnd,out b) && b.B-b.T>b.R-b.L;
+  }
+  public static bool Above(IntPtr top,IntPtr bottom) {
+    Box t,b; return GetWindowRect(top,out t)&&GetWindowRect(bottom,out b)&&t.B<=b.T;
+  }
   public static bool Click(IntPtr h) {
     if(h==IntPtr.Zero) return false;
     UIntPtr result;
@@ -81,6 +94,12 @@ public static class RecorderStudioCheck {
   Invoke-RecorderControl 'Voice First: On'
   Invoke-RecorderControl 'Voice First: Off'
   Invoke-RecorderControl 'Settings'
+  $null = Find-RecorderControl 'Auto disconnect: Off'
+  $null = Find-RecorderControl 'Auto silence: Off'
+  Invoke-RecorderControl 'Auto silence: Off'
+  Invoke-RecorderControl 'Auto silence: On'
+  Invoke-RecorderControl 'Silence wait: 3 s'
+  $null = Find-RecorderControl 'Silence wait: 5 s'
   Invoke-RecorderControl 'Hum filter: On'
   Invoke-RecorderControl 'Hum filter: Off'
   Invoke-RecorderControl 'Auto level: On'
@@ -98,9 +117,14 @@ public static class RecorderStudioCheck {
     $null = Find-RecorderControl $themeOrder[$index]
   }
   Invoke-RecorderControl 'Settings'
+  $null = Find-RecorderControl 'Meter: Studio Bar'
+  $null = Find-RecorderControl 'Palette: Gold'
   Invoke-RecorderControl 'Mini mode'
-  $null = Find-RecorderControl 'Headphones: Off'
-  $null = Find-RecorderControl 'Voice First: On'
+  $null = Find-RecorderControl 'Standby'
+  $timer = Find-RecorderControl '00:00:00'
+  if (-not [RecorderStudioCheck]::Portrait($window)) { throw 'Mini is not portrait.' }
+  if (-not [RecorderStudioCheck]::Above($timer,(Find-RecorderControl 'Record'))) { throw 'Mini timer overlaps controls.' }
+  $null = Find-RecorderControl 'Save live copy'
   Invoke-RecorderControl 'Expand'
   $null = Find-RecorderControl 'Record'
   Write-Host 'Verified native System, Light, Dark controls, live-monitor preset toggle and compact/full switching.'

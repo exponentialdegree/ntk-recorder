@@ -20,6 +20,8 @@ cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /Fo"build\voice_first_test.
 build\voice_first_test.exe || exit /b 1
 cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /Fo"build\speech_cleanup_test.obj" /Fe"build\speech_cleanup_test.exe" speech_cleanup_test.cpp || exit /b 1
 build\speech_cleanup_test.exe || exit /b 1
+cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /Fo"build\input_pause_test.obj" /Fe"build\input_pause_test.exe" input_pause_test.cpp || exit /b 1
+build\input_pause_test.exe || exit /b 1
 cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /Fo"build\mp3_export_test.obj" /Fe"build\mp3_export_test.exe" mp3_export_test.cpp ole32.lib || exit /b 1
 rc /nologo /fo "build\app.res" app.rc || exit /b 1
 cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /DUNICODE /D_UNICODE /Fo"build\recorder.obj" /Fe"build\NTK Recorder Native.exe" recorder.cpp build\app.res /link /MACHINE:X64 /SUBSYSTEM:WINDOWS /MANIFEST:NO || exit /b 1
