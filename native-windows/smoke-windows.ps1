@@ -34,7 +34,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $encodeDir = Join-Path $base 'MP3 through Recorder'
 $encode = Start-Process -FilePath $singleExe -ArgumentList "--self-test-mp3 `"$encodeDir`"" -WorkingDirectory $base -Wait -PassThru
 if ($encode.ExitCode -ne 0) { throw "Recorder EXE MP3 test exited with $($encode.ExitCode)." }
-& ffmpeg -nostdin -v error -xerror -i (Join-Path $encodeDir 'Recorder-128.mp3') -f null NUL
+$decoder = & (Join-Path $PSScriptRoot 'ci-mp3-decoder.ps1')
+& $decoder -nostdin -v error -xerror -i (Join-Path $encodeDir 'Recorder-128.mp3') -f null NUL
 if ($LASTEXITCODE -ne 0) { throw 'The MP3 produced by the actual Recorder did not decode.' }
 $gui = Start-Process -FilePath $singleExe -WorkingDirectory $base -PassThru
 try {
