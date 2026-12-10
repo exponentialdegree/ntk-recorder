@@ -1,0 +1,41 @@
+name: Windows native Recorder EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [windows-desktop-release]
+    paths:
+      - .github/workflows/windows-native-recorder.yml
+      - native-windows/**
+  pull_request:
+    paths:
+      - '.github/workflows/windows-native-recorder.yml'
+      - 'native-windows/**'
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: 'x64'
+      - name: Build native Recorder and check WAV/monitor math
+        shell: cmd
+        run: native-windows\build.cmd
+      - name: Smoke test the EXE without an installer or sidecar
+        shell: pwsh
+        run: ./native-windows/smoke-windows.ps1
+      - name: Upload native executable and SHA256
+        uses: actions/upload-artifact@v4
+        with:
+          name: NTK-Recorder-Native-Windows-x64
+          path: |
+            native-windows/build/NTK Recorder Native.exe
+            native-windows/build/NTK Recorder Native.exe.sha256
+          if-no-files-found: error
