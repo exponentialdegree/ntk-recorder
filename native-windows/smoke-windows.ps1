@@ -176,8 +176,7 @@ public static class RecorderStudioCheck {
   $stop = Find-RecorderControl 'Stop'
   if (-not [RecorderStudioCheck]::TextFits($stop,'Stop',$true)) { throw 'Mini Stop caption does not fit.' }
   $null = Find-RecorderControl 'Save live copy'
-  # Produces a long status without depending on a physical mic or encoding job.
-  Invoke-RecorderControl 'Live cleanup: Off'
+  # Cleanup was turned back on in Settings. Toggle it off from Mini.
   Invoke-RecorderControl 'Live cleanup: On'
   $compact = 'Cleanup off. Earlier audio unchanged.'
   $shortStatus = Find-RecorderControl $compact
