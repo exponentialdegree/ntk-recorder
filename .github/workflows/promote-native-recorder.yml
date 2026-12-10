@@ -18,13 +18,13 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: exponentialdegree/ntk-recorder
-      BUILD_RUN: '48477880269'
-      TESTED_SHA: 41806142d4f1388e261f417b68c03693579d7da3
-      ARTIFACT_ID: '16368144109'
-      ARCHIVE_SHA: 4449c469fa76f6bbab6d0257bab2e541ae940f92d0246e72b6ed2556de44fa0d
+      BUILD_RUN: '48479499409'
+      TESTED_SHA: 57be736cb5f0c9b45475c7966419b57692a719c1
+      ARTIFACT_ID: '16370440142'
+      ARCHIVE_SHA: f109c0423a052588a5e2623214d3ac9d38dde82ffd4a40a3910080983519708a
       ARTIFACT_Recorder: NTK-Recorder-Native-Windows-x64
       SETUP: NTK-Recorder-Native-Windows-x64.exe
-      RELEASE_TAG: v0.1.0-native-portable.1
+      RELEASE_TAG: v0.1.0-native-portable.2
     steps:
       - name: Verify the successful run and original Windows archive
         shell: bash
@@ -71,9 +71,9 @@ jobs:
           cat > release-notes.md <<'NOTES'
           Download **NTK-Recorder-Native-Windows-x64.exe** and double-click it. No setup, ZIP extraction, browser, local web server or developer tools. Intended for 64-bit Windows 10/11.
           
-          Windows standalone launch and close passed, and a synthetic recording wrote the expected WAV to disk. This native preview supports WAV, not MP3 or the older mixer's full feature set. Physical microphone, Line In, headphones, and Mini dragging remain untested.
+          Windows standalone launch and close, System/Light/Dark theme selection, Voice First controls, and compact/full switching passed. A synthetic recording wrote the expected WAV to disk. Voice First affects monitoring, not the saved audio. This native preview supports WAV, not MP3 or the older mixer's full feature set. Physical microphone, Line In, headphones, and Mini dragging remain untested.
           
           This is an unsigned preview. Windows may show an unrecognized-app warning. Do not run it if you cannot verify the source or if your device policy blocks it. The attached checksum lets you compare your download with the verified file.
           NOTES
-          gh release create "$RELEASE_TAG" "$SETUP" SHA256SUMS.txt --repo "$GH_REPO" --target "$TESTED_SHA" --draft --prerelease --title 'NTK Recorder Native | Windows portable preview 1' --notes-file release-notes.md
+          gh release create "$RELEASE_TAG" "$SETUP" SHA256SUMS.txt --repo "$GH_REPO" --target "$TESTED_SHA" --draft --prerelease --title 'NTK Recorder Native | Windows portable preview 2' --notes-file release-notes.md
 
