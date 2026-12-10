@@ -90,6 +90,12 @@ public static class RecorderStudioCheck {
   public static bool Above(IntPtr top,IntPtr bottom) {
     Box t,b; return GetWindowRect(top,out t)&&GetWindowRect(bottom,out b)&&t.B<=b.T;
   }
+  [StructLayout(LayoutKind.Sequential)] private struct Pt {public int X,Y;}
+  [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hwnd,ref Pt point);
+  public static bool TimerAboveMeter(IntPtr window,IntPtr timer,int meterTop) {
+    var p=new Pt {Y=meterTop}; Box t;
+    return ClientToScreen(window,ref p)&&GetWindowRect(timer,out t)&&p.Y-t.B>=8;
+  }
   public static bool Click(IntPtr h) {
     if(h==IntPtr.Zero) return false;
     UIntPtr result;
@@ -108,6 +114,7 @@ public static class RecorderStudioCheck {
       throw "Recorder control did not respond: $label"
     }
   }
+  if (-not [RecorderStudioCheck]::TimerAboveMeter($window,(Find-RecorderControl '00:00:00'),171)) { throw 'Main timer overlaps the live meter.' }
   Invoke-RecorderControl 'Voice First: On'
   Invoke-RecorderControl 'Voice First: Off'
   Invoke-RecorderControl 'Settings'
@@ -142,6 +149,7 @@ public static class RecorderStudioCheck {
   Invoke-RecorderControl 'Mini mode'
   $null = Find-RecorderControl 'Standby'
   $timer = Find-RecorderControl '00:00:00'
+  if (-not [RecorderStudioCheck]::TimerAboveMeter($window,$timer,116)) { throw 'Mini timer overlaps the live meter.' }
   if (-not [RecorderStudioCheck]::Portrait($window)) { throw 'Mini is not portrait.' }
   if (-not [RecorderStudioCheck]::Above($timer,(Find-RecorderControl 'Record'))) { throw 'Mini timer overlaps controls.' }
   $null = Find-RecorderControl 'Save live copy'

@@ -87,6 +87,7 @@ std::wstring inputName(UINT id) {
     if (waveInGetDevCapsW(id,&caps,sizeof(caps)) != MMSYSERR_NOERROR || !caps.szPname[0])
         return L"Windows input";
     const std::wstring full(caps.szPname);
+    if(full==L"Microsoft Sound Mapper")return L"Windows default input";
     std::wstring lower=full;
     for (auto& ch:lower) ch=static_cast<wchar_t>(std::towlower(ch));
     if (lower.find(L"line in")!=std::wstring::npos || lower.find(L"line-in")!=std::wstring::npos
@@ -369,7 +370,7 @@ class Recorder {
     float livePeak_=0;
     ntk::Theme theme_ = ntk::Theme::System;
     ntk::Palette colors_{};
-    HBRUSH panelBrush_ = nullptr, inputBrush_ = nullptr;
+    HBRUSH panelBrush_=nullptr,inputBrush_=nullptr,canvasBrush_=nullptr;
     bool dark_ = false, contrast_ = false, paletteReady_ = false, voiceFirst_ = true, humFilter_ = true, autoLevel_ = true;
     RECT tray_{}, graph_{}, footer_{}, sidebar_{};
 
@@ -450,7 +451,9 @@ class Recorder {
         colors_ = ntk::palette(dark_,contrast_);
         if (panelBrush_) DeleteObject(panelBrush_);
         if (inputBrush_) DeleteObject(inputBrush_);
-        panelBrush_ = CreateSolidBrush(colors_.panel); inputBrush_ = CreateSolidBrush(colors_.inset);
+        if (canvasBrush_) DeleteObject(canvasBrush_);
+        panelBrush_=CreateSolidBrush(colors_.panel);inputBrush_=CreateSolidBrush(colors_.inset);
+        canvasBrush_=CreateSolidBrush(colors_.canvas);
         ntk::updateCaption(window_,dark_);
         if (themeButton_) SetWindowTextW(themeButton_,theme_ == ntk::Theme::System ? L"Theme: System" : theme_ == ntk::Theme::Light ? L"Theme: Light" : L"Theme: Dark");
         for (HWND h=GetWindow(window_,GW_CHILD);h;h=GetWindow(h,GW_HWNDNEXT)) InvalidateRect(h,nullptr,TRUE);
@@ -869,6 +872,7 @@ public:
         if (clockFont_) DeleteObject(clockFont_);
         if (panelBrush_) DeleteObject(panelBrush_);
         if (inputBrush_) DeleteObject(inputBrush_);
+        if (canvasBrush_) DeleteObject(canvasBrush_);
     }
 
     void initialize(HWND window) {
@@ -955,7 +959,7 @@ public:
         auto show=[](HWND h,bool y){if(h) ShowWindow(h,y?SW_SHOW:SW_HIDE);};
         sidebar_={};
         tray_={p-5,mini_?6:49,q+5,mini_?241:290};
-        graph_={p+8,mini_?111:140,q-8,mini_?221:239};
+        graph_={p+8,mini_?116:171,q-8,mini_?221:269};
         footer_=mini_ ? RECT{} : RECT{p-5,347,q+5,options?706:628};
         for(auto h:{brand_,settings_}) show(h,!mini_);
         show(folderButton_,studio);show(liveCopyButton_,!options);show(meterStyleButton_,studio);show(meterPaletteButton_,studio);
@@ -969,8 +973,8 @@ public:
         for(auto h:{recordingLabel_,recordingGainWidget_,gainLabel_,gain_,listen_,voiceButton_})show(h,studio);
         move(brand_,p,16,width-110,24); move(settings_,q-100,8,100,34);
         const int statusTop=mini_?17:64;
-        move(stateLabel_,p+8,statusTop,width-16,25);
-        move(elapsed_,p+8,statusTop+28,width-16,60);
+        move(stateLabel_,p+8,statusTop,width-16,23);
+        move(elapsed_,p+8,statusTop+27,width-16,61);
         move(visualLabel_,p+8,mini_?110:140,width-113,20);
         move(clippingLabel_,q-99,mini_?110:140,91,20);
         const int transport=mini_?249:300, third=(width-16)/3;
@@ -1166,9 +1170,14 @@ public:
                 ctrl==formatLabel_ || ctrl==warning_ || ctrl==visualLabel_ ? colors_.muted : colors_.ink;
             SetTextColor(dc,color);
             const bool field=msg!=WM_CTLCOLORSTATIC || ctrl==name_ || ctrl==input_;
-            SetBkColor(dc,field?colors_.inset:colors_.panel);
-            if(!field) SetBkMode(dc,TRANSPARENT);
-            return reinterpret_cast<LRESULT>(field?inputBrush_:GetStockObject(NULL_BRUSH));
+            const bool onCanvas=mini_&&ctrl==status_;
+            const auto background=field?colors_.inset:onCanvas?colors_.canvas:colors_.panel;
+            SetBkMode(dc,OPAQUE);
+            SetBkColor(dc,background);
+            // Nontransparent controls erase their full bounds before painting.
+            // A null brush leaves old digits/status strings visible as they change.
+            const auto brush=field?inputBrush_:onCanvas?canvasBrush_:panelBrush_;
+            return reinterpret_cast<LRESULT>(brush?brush:GetSysColorBrush(COLOR_WINDOW));
         }
         case WM_GETMINMAXINFO: {
             auto* minmax = reinterpret_cast<MINMAXINFO*>(l);
@@ -1364,7 +1373,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show) {
     cls.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(101));
     cls.hbrBackground=reinterpret_cast<HBRUSH>(COLOR_WINDOW+1);
     if (!RegisterClassW(&cls)) return 1;
-    auto window=CreateWindowExW(0,ClassName,L"NTK Recorder",WS_OVERLAPPEDWINDOW,
+    auto window=CreateWindowExW(0,ClassName,L"NTK Recorder",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
         CW_USEDEFAULT,CW_USEDEFAULT,478,784,nullptr,nullptr,instance,&app);
     if (!window) return 2;
     ShowWindow(window,show); UpdateWindow(window);
