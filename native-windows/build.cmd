@@ -35,9 +35,9 @@ cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /Fo"build\mp3_export_test.o
 if "%GITHUB_ACTIONS%"=="true" if defined MP3_LIB powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0smoke-mp3.ps1" || exit /b 1
 set "FORMAT_FLAGS="
 set "FORMAT_LIBS="
-if defined MP3_LIB (
+if /I "%NTK_EXTRA_FORMATS%"=="1" if defined MP3_LIB (
   powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0build-vorbis.ps1" || exit /b 1
-  set "FORMAT_FLAGS=/DNTK_OGG_USE_VORBIS /Ibuild\vorbis-static\include"
+  set "FORMAT_FLAGS=/DNTK_ENABLE_EXTRA_FORMATS /DNTK_OGG_USE_VORBIS /Ibuild\vorbis-static\include"
   set "FORMAT_LIBS=build\vorbis-static\lib\vorbisenc.lib build\vorbis-static\lib\vorbis.lib build\vorbis-static\lib\ogg.lib"
 )
 if defined FORMAT_LIBS (

@@ -32,8 +32,10 @@
 #include "live_copy.hpp"
 #ifdef NTK_MP3_USE_LAME
 #include "mp3_export.hpp"
+#ifdef NTK_ENABLE_EXTRA_FORMATS
 #include "aac_export.hpp"
 #include "ogg_export.hpp"
+#endif
 #endif
 
 #pragma comment(lib,"winmm.lib")
@@ -378,8 +380,11 @@ class Recorder {
     inline static constexpr const wchar_t* qualityLabels_[]{L"Compact",L"Standard",L"High"};
     std::future<ntk::Mp3ExportResult> audioFuture_;
     HWND formatButton_=nullptr,rateButton_=nullptr;
-    unsigned mp3Bitrate_=ntk::kDefaultMp3Kbps, aacBitrate_=ntk::kDefaultAacKbps;
+    unsigned mp3Bitrate_=ntk::kDefaultMp3Kbps;
+#ifdef NTK_ENABLE_EXTRA_FORMATS
+    unsigned aacBitrate_=ntk::kDefaultAacKbps;
     ntk::OggQuality oggQuality_=ntk::kDefaultOggQuality;
+#endif
     AudioFormat outputFormat_=AudioFormat::Mp3;
     void showFormatChoices() {
         SetWindowTextW(formatButton_,(std::wstring(L"Save: ")+formatLabels_[static_cast<unsigned>(outputFormat_)]).c_str());
@@ -387,8 +392,12 @@ class Recorder {
         switch(outputFormat_) {
             case AudioFormat::Wav: quality=L"WAV uses sample rate";break;
             case AudioFormat::Mp3: quality=L"MP3: "+std::to_wstring(mp3Bitrate_)+L" kbps";break;
+#ifdef NTK_ENABLE_EXTRA_FORMATS
             case AudioFormat::Aac: quality=L"AAC: "+std::to_wstring(aacBitrate_)+L" kbps";break;
             case AudioFormat::Ogg: quality=std::wstring(L"Ogg: ")+qualityLabels_[static_cast<unsigned>(oggQuality_)];break;
+#else
+            default: break;
+#endif
         }
         SetWindowTextW(rateButton_,quality.c_str());
         InvalidateRect(formatButton_,nullptr,TRUE);
@@ -573,12 +582,18 @@ class Recorder {
             const auto format=outputFormat_;
             auto dest=take_.name();dest.replace_extension(format==AudioFormat::Mp3?L".mp3":format==AudioFormat::Aac?L".m4a":L".ogg");
             try {
-                audioFuture_=std::async(std::launch::async,[source,dest,format,removeScratch=cleanValid,mp3=mp3Bitrate_,aac=aacBitrate_,ogg=oggQuality_]{
+                audioFuture_=std::async(std::launch::async,[source,dest,format,removeScratch=cleanValid,mp3=mp3Bitrate_
+#ifdef NTK_ENABLE_EXTRA_FORMATS
+                    ,aac=aacBitrate_,ogg=oggQuality_
+#endif
+                    ]{
                     try {
                         ntk::Mp3ExportResult result{false,{}};
                         if(format==AudioFormat::Mp3)result=ntk::exportMp3(source.wstring(),dest.wstring(),mp3);
+#ifdef NTK_ENABLE_EXTRA_FORMATS
                         else if(format==AudioFormat::Ogg)result=ntk::exportOgg(source.wstring(),dest.wstring(),ogg);
                         else {const auto r=ntk::exportAac(source.wstring(),dest.wstring(),aac);result={r.ok,r.error};}
+#endif
                         if(result.ok&&removeScratch)DeleteFileW(source.c_str());
                         if(!result.ok&&removeScratch)result.error+=L" Clean WAV is in Live cleanup recovery.";
                         return result;
@@ -1009,6 +1024,8 @@ public:
             if(calibrating_||state_==State::Ending||exportsPending()||
                (state_!=State::Idle&&!liveClean_.open()))break;
             saveCleaned_=!saveCleaned_;
+            if(cleaningTake_&&(state_==State::Running||state_==State::Paused))
+                logGap(saveCleaned_?"cleanup_on":"cleanup_off");
             SetWindowTextW(cleanedButton_,saveCleaned_?L"Live cleanup: On":L"Live cleanup: Off");
             status(saveCleaned_?(liveClean_.trained()?L"Cleanup on from here. The original WAV stays raw.":
                 L"Cleanup on. Use Learn generator hum for stronger suppression.") :
@@ -1019,7 +1036,7 @@ public:
                 if(!saveCleaned_){saveCleaned_=true;SetWindowTextW(cleanedButton_,L"Live cleanup: On");}
 #ifdef NTK_MP3_USE_LAME
                 if(outputFormat_==AudioFormat::Wav){
-                    status(L"Choose MP3, AAC or Ogg for live cleanup. WAV only keeps raw audio.");
+                    status(L"Choose MP3 for live cleanup. WAV only keeps raw audio.");
                     break;
                 }
 #endif
@@ -1034,24 +1051,33 @@ public:
             const bool choosingFormat=id==OutputFormat;
             if(state_!=State::Idle||exportsPending()||(!choosingFormat&&outputFormat_==AudioFormat::Wav))break;
             if(const auto menu=CreatePopupMenu()) {
+#ifdef NTK_ENABLE_EXTRA_FORMATS
+                constexpr unsigned numFormats=4;
+#else
+                constexpr unsigned numFormats=2;
+#endif
                 const HWND anchor=choosingFormat?formatButton_:rateButton_;
                 const auto add=[&](unsigned i,bool checked,const wchar_t* label){AppendMenuW(menu,MF_STRING|(checked?MF_CHECKED:0),i+1,label);};
                 const auto rates=[&](const auto& values,unsigned current){
                     for(unsigned i=0;i<values.size();++i)add(i,values[i]==current,(std::to_wstring(values[i])+L" kbps").c_str());
                 };
                 if(choosingFormat) {
-                    for(unsigned i=0;i<4;++i)add(i,static_cast<unsigned>(outputFormat_)==i,formatLabels_[i]);
+                    for(unsigned i=0;i<numFormats;++i)add(i,static_cast<unsigned>(outputFormat_)==i,formatLabels_[i]);
                 } else if(outputFormat_==AudioFormat::Mp3) rates(ntk::kMp3Bitrates,mp3Bitrate_);
+#ifdef NTK_ENABLE_EXTRA_FORMATS
                 else if(outputFormat_==AudioFormat::Aac) rates(ntk::kAacBitrates,aacBitrate_);
                 else for(unsigned i=0;i<3;++i)add(i,static_cast<unsigned>(oggQuality_)==i,qualityLabels_[i]);
+#endif
                 RECT r{};GetWindowRect(anchor,&r);
                 const auto selected=static_cast<unsigned>(TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,r.left,r.bottom,0,window_,nullptr));
                 DestroyMenu(menu);
                 if(!selected)break;
-                if(choosingFormat&&selected<=4) outputFormat_=static_cast<AudioFormat>(selected-1);
+                if(choosingFormat&&selected<=numFormats) outputFormat_=static_cast<AudioFormat>(selected-1);
                 else if(!choosingFormat&&outputFormat_==AudioFormat::Mp3&&selected<=ntk::kMp3Bitrates.size())mp3Bitrate_=ntk::kMp3Bitrates[selected-1];
+#ifdef NTK_ENABLE_EXTRA_FORMATS
                 else if(!choosingFormat&&outputFormat_==AudioFormat::Aac&&selected<=ntk::kAacBitrates.size())aacBitrate_=ntk::kAacBitrates[selected-1];
                 else if(!choosingFormat&&outputFormat_==AudioFormat::Ogg&&selected<=3)oggQuality_=static_cast<ntk::OggQuality>(selected-1);
+#endif
                 showFormatChoices();
                 updateState();
             }
@@ -1291,6 +1317,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show) {
             try {return snapshotSelfTest(folder);}catch(...){return 36;}
         }
 #ifdef NTK_MP3_USE_LAME
+#ifdef NTK_ENABLE_EXTRA_FORMATS
         if (argc == 3 && std::wstring_view(argv[1]) == L"--self-test-formats") {
             const fs::path folder(argv[2]);LocalFree(argv);
             try {
@@ -1304,6 +1331,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show) {
                 return 49;
             }catch(...){return 50;}
         }
+#endif
         if (argc == 3 && std::wstring_view(argv[1]) == L"--self-test-mp3") {
             const fs::path folder(argv[2]);LocalFree(argv);
             try {

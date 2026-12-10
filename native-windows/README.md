@@ -93,16 +93,18 @@ audio; it cannot retroactively change what was already written.
 still applies) and is written directly to disk throughout the take. Recorder
 also writes a separate, short-delay cleaned WAV in the recovery folder while
 recording. **Save live copy** saves a playable copy of that cleaned track when
-it is active. On Stop, the selected MP3 (128 kbps by default), AAC, or Ogg export
+it is active. On Stop, the selected MP3 (128 kbps by default) export
 is encoded from the cleaned track; after a successful export the working cleaned
 WAV is removed. If export fails or power is lost, look in **Live cleanup
 recovery** for the partial or completed cleaned WAV. The original stays beside
 the compressed file. **WAV only** keeps raw audio only. Switch **Live cleanup**
 on or off during a take; the compressed track uses the setting from that point
-forward, and earlier audio stays unchanged.
+forward, and earlier audio stays unchanged. Each switch records its exact position
+in the matching input-events CSV.
 The live filter reduces learned steady noise; it cannot reliably isolate a
 speaker from loud instruments or suppress every kind of background sound.
 
-Ogg output uses the Xiph.org libogg and libvorbis libraries. See their COPYING
+AAC/Ogg are experimental and excluded from the default release. To run local
+codec tests, set `NTK_EXTRA_FORMATS=1` before building. Ogg uses the Xiph.org libogg and libvorbis libraries. See their COPYING
 notices in the corresponding source/relink bundle. AAC uses Windows Media
 Foundation; if your Windows edition lacks the codec, the raw WAV is still kept.
