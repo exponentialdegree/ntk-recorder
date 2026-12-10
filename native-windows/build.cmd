@@ -20,6 +20,8 @@ cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /Fo"build\voice_first_test.
 build\voice_first_test.exe || exit /b 1
 cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /Fo"build\speech_cleanup_test.obj" /Fe"build\speech_cleanup_test.exe" speech_cleanup_test.cpp || exit /b 1
 build\speech_cleanup_test.exe || exit /b 1
+cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /Fo"build\generator_denoise_test.obj" /Fe"build\generator_denoise_test.exe" generator_denoise_test.cpp || exit /b 1
+build\generator_denoise_test.exe || exit /b 1
 cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /Fo"build\input_pause_test.obj" /Fe"build\input_pause_test.exe" input_pause_test.cpp || exit /b 1
 build\input_pause_test.exe || exit /b 1
 set "MP3_FLAGS="

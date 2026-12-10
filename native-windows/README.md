@@ -79,3 +79,28 @@ Settings. Recorder completes the original first and then writes a new
 at Stop for the entire copy. The status says when that copy is ready.
 A failed conversion never replaces the original, and existing output is never
 overwritten. This option uses extra disk space and starts off.
+
+## Live cleanup and WAV backup
+
+On the native version with live cleanup, **Settings → Learn generator hum**
+listens to the selected input for about two seconds without saving a take.
+Let the generator run normally and keep speech and music quiet while it learns.
+Then press **Record**. If the input changes, calibrate again. When the hum
+changes during a take, Settings → Relearn generator applies to subsequent
+audio; it cannot retroactively change what was already written.
+
+**Live cleanup** starts On. The original WAV is unfiltered (the recording level
+still applies) and is written directly to disk throughout the take. Recorder
+also writes a separate, short-delay cleaned WAV in the recovery folder while
+recording. **Save live copy** saves a playable copy of that cleaned track when
+it is active. On Stop, the selected MP3 (128 kbps by default), AAC, or Ogg export
+is encoded from the cleaned track; after a successful export the working cleaned
+WAV is removed. If export fails or power is lost, look in **Live cleanup
+recovery** for the partial or completed cleaned WAV. The original stays beside
+the compressed file. **WAV only** and **Live cleanup Off** keep raw audio.
+The live filter reduces learned steady noise; it cannot reliably isolate a
+speaker from loud instruments or suppress every kind of background sound.
+
+Ogg output uses the Xiph.org libogg and libvorbis libraries. See their COPYING
+notices in the corresponding source/relink bundle. AAC uses Windows Media
+Foundation; if your Windows edition lacks the codec, the raw WAV is still kept.

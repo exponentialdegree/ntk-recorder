@@ -26,6 +26,7 @@
 #include "studio_theme.hpp"
 #include "speech_cleanup.hpp"
 #include "cleaned_wave.hpp"
+#include "generator_denoise.hpp"
 #include "input_pause.hpp"
 #include "level_desk_meter.hpp"
 #include "live_copy.hpp"
@@ -48,7 +49,7 @@
 namespace fs = std::filesystem;
 using byte = uint8_t;
 constexpr wchar_t ClassName[] = L"NTKRecorderNativeWin32";
-enum IDs { Record = 101, Pause, Stop, Settings, Mini, OpenFolder, Listen, MonitorLevel, RecordingLevel, VoicePreset, ThemeSelector, RecordPage, HumFilter, AutoLevel, SaveCleaned, PauseDisconnect, PauseSilence, SilenceWait, MeterStyle, MeterPalette, SaveLiveCopy, OutputFormat, Mp3Rate };
+enum IDs { Record = 101, Pause, Stop, Settings, Mini, OpenFolder, Listen, MonitorLevel, RecordingLevel, VoicePreset, ThemeSelector, RecordPage, HumFilter, AutoLevel, SaveCleaned, PauseDisconnect, PauseSilence, SilenceWait, MeterStyle, MeterPalette, SaveLiveCopy, OutputFormat, Mp3Rate, LearnGenerator };
 
 std::wstring displayTime(uint64_t frames, unsigned rate) {
     const auto seconds = (frames / std::max(1u, rate));
@@ -157,6 +158,15 @@ public:
         return false;
     }
 
+    bool startExact(const fs::path& path,unsigned rate) {
+        if (file_!=INVALID_HANDLE_VALUE) return false;
+        rate_=rate;bytes_=0;name_=path;
+        file_=CreateFileW(path.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(file_==INVALID_HANDLE_VALUE)return false;
+        if(header(0)&&FlushFileBuffers(file_))return true;
+        finish();return false;
+    }
+
     bool append(const void* data, uint32_t length) {
         if (file_ == INVALID_HANDLE_VALUE || length % 2 || length > ntk::MaxPcmBytes - bytes_) return false;
         if (!length) return true;
@@ -177,6 +187,68 @@ public:
     }
 };
 
+class LiveCleanTake {
+    ntk::GeneratorDenoise denoise_;
+    ntk::VoiceFirst voice_;
+    ntk::SpeechCleanup cleanup_;
+    DiskTake disk_;
+    std::array<std::int16_t,ntk::ChunkSamples> pcm_{};
+    std::size_t front_=0;
+    bool open_=false, failed_=false;
+public:
+    bool start(const fs::path& raw,unsigned rate,bool reuse) {
+        resetFilters(rate,reuse);
+        // A visible recovery file would be easily mistaken for the unfiltered WAV.
+        // Keep the independently playable intermediate in a clearly named subfolder.
+        const auto folder=raw.parent_path()/L"Live cleanup recovery";
+        std::error_code err;
+        fs::create_directories(folder,err);
+        open_=!err&&disk_.startExact(folder/(raw.stem().wstring()+L"-Clean.wav"),rate);
+        failed_=!open_;
+        return open_;
+    }
+    void resetFilters(unsigned rate,bool reuse) {
+        denoise_.reset(rate,reuse);
+        cleanup_.reset(rate,false,false); voice_.reset(rate,false);
+        front_=denoise_.latencySamples();
+    }
+    bool trained() const noexcept { return denoise_.trained(); }
+    bool learning() const noexcept { return denoise_.learning(); }
+    void learn() noexcept { denoise_.startLearning(); }
+    void calibrate(const std::int16_t* input,unsigned n) {
+        if(n>pcm_.size())return;
+        std::copy_n(input,n,pcm_.data());
+        denoise_.processAligned(pcm_.data(),n,true);
+    }
+    bool open() const noexcept {return open_&&!failed_;}
+    bool failed() const noexcept {return failed_;}
+    const DiskTake& disk() const noexcept {return disk_;}
+    const std::int16_t* samples() const noexcept {return pcm_.data();}
+    unsigned put(const std::int16_t* input,unsigned n,ntk::CleanupOptions options) {
+        if(!open()||n>pcm_.size())return 0;
+        if(input) std::copy_n(input,n,pcm_.begin()); else std::fill_n(pcm_.begin(),n,0);
+        denoise_.processAligned(pcm_.data(),n,options.hum);
+        const auto skip=(std::min)(front_,static_cast<std::size_t>(n));
+        front_-=skip;
+        const auto audible=n-static_cast<unsigned>(skip);
+        if(!audible)return 0;
+        if(skip)std::move(pcm_.begin()+skip,pcm_.begin()+n,pcm_.begin());
+        cleanup_.process(pcm_.data(),audible,options.hum,options.autoLevel);
+        voice_.process(pcm_.data(),audible,options.voice);
+        if(!disk_.append(pcm_.data(),audible*2u)){failed_=true;return 0;}
+        return audible;
+    }
+    bool finish(ntk::CleanupOptions options) {
+        if(!open_)return false;
+        const auto needed=denoise_.latencySamples();
+        for(std::size_t n=0;!failed_&&n<needed;){
+            const auto frames=static_cast<unsigned>((std::min)(pcm_.size(),needed-n));
+            put(nullptr,frames,options);n+=frames;
+        }
+        open_=false;
+        return disk_.finish()&&!failed_;
+    }
+};
 class MonitorOutput {
     struct Block {
         WAVEHDR header{};
@@ -224,15 +296,17 @@ public:
         }
         return true;
     }
-    bool offer(const int16_t* source, unsigned count, unsigned gain, bool voiceFirst, bool humFilter, bool autoLevel) {
+    bool offer(const int16_t* source, unsigned count, unsigned gain, bool voiceFirst, bool humFilter, bool autoLevel, bool precleaned=false) {
         if (!output_) return false;
         if (!count || !gain) return true;
         for (auto& block : pool_) {
             if (!block.prepared || (block.header.dwFlags & WHDR_INQUEUE)) continue;
             const unsigned n = std::min(count,ntk::ChunkSamples);
             std::copy_n(source,n,block.pcm.begin());
-            cleanup_.process(block.pcm.data(),n,humFilter,autoLevel);
-            voice_.process(block.pcm.data(),n,voiceFirst);
+            if(!precleaned) {
+                cleanup_.process(block.pcm.data(),n,humFilter,autoLevel);
+                voice_.process(block.pcm.data(),n,voiceFirst);
+            }
             for (unsigned i=0; i<n; ++i) block.pcm[i]=ntk::monitorSample(block.pcm[i],gain);
             block.header.dwBufferLength=n*sizeof(int16_t);
             return waveOutWrite(output_,&block.header,sizeof(WAVEHDR))==MMSYSERR_NOERROR;
@@ -277,7 +351,6 @@ class Recorder {
     RECT tray_{}, graph_{}, footer_{}, sidebar_{};
 
     unsigned themeTick_ = 0;
-    std::future<bool> cleanFuture_;
 #ifdef NTK_MP3_USE_LAME
     enum class AudioFormat : unsigned { Wav, Mp3, Aac, Ogg };
     inline static constexpr const wchar_t* formatLabels_[]{L"WAV only",L"MP3 + WAV",L"AAC (.m4a) + WAV",L"Ogg Vorbis + WAV"};
@@ -302,14 +375,26 @@ class Recorder {
     }
 #endif
     bool exportsPending() const {
-        return cleanFuture_.valid()
 #ifdef NTK_MP3_USE_LAME
-            ||audioFuture_.valid()
+        return audioFuture_.valid();
+#else
+        return false;
 #endif
-            ;
     }
-    bool saveCleaned_ = false;
-    fs::path cleanTarget_;
+    bool saveCleaned_=true, cleaningTake_=false, calibrating_=false, calibrationReady_=false;
+    HWND learnGenerator_=nullptr;
+    std::wstring calibrationInput_;
+    unsigned calibrationRate_=0;
+    ULONGLONG calibrationDeadline_=0;
+    ntk::CleanupOptions cleanupOptions() const {return {voiceFirst_,humFilter_,autoLevel_};}
+    void showGeneratorButton() {
+        SetWindowTextW(learnGenerator_,liveClean_.learning()?L"Listening for hum...":
+            liveClean_.trained()?L"Relearn generator":L"Learn generator hum");
+        InvalidateRect(learnGenerator_,nullptr,TRUE);
+    }
+    const DiskTake& snapshotSource() const {
+        return cleaningTake_&&liveClean_.open()?liveClean_.disk():take_;
+    }
     HFONT headingFont_ = nullptr, normalFont_ = nullptr, clockFont_ = nullptr;
     State state_ = State::Idle;
     HWAVEIN device_ = nullptr;
@@ -322,6 +407,7 @@ class Recorder {
     int peak_ = 0;
     RECT restore_{};
     DiskTake take_;
+    LiveCleanTake liveClean_;
     std::array<Chunk, 8> chunks_{};
     fs::path folder_;
 
@@ -383,11 +469,13 @@ class Recorder {
         EnableWindow(record_, idle && !folder_.empty());
         EnableWindow(name_, idle);
         EnableWindow(input_, idle);
+        EnableWindow(cleanedButton_,idle);
+        EnableWindow(learnGenerator_,idle||(state_==State::Running&&liveClean_.open()));
 #ifdef NTK_MP3_USE_LAME
         EnableWindow(formatButton_,idle);EnableWindow(rateButton_,idle&&outputFormat_!=AudioFormat::Wav);
 #endif
         for(auto h:{pauseDisconnectButton_,pauseSilenceButton_,silenceWaitButton_})EnableWindow(h,idle);
-        EnableWindow(pause_, state_ == State::Running || state_ == State::Paused);
+        EnableWindow(pause_, !calibrating_&&(state_ == State::Running || state_ == State::Paused));
         EnableWindow(stop_, state_ == State::Running || state_ == State::Paused);
         SetWindowTextW(pause_, state_ == State::Paused ? L"Resume" : L"Pause");
         const auto ps=gate_.state();
@@ -397,6 +485,7 @@ class Recorder {
         auto caption = std::wstring(!taking?(state_==State::Ending||exportsPending()?L"Saving":L"Standby")
             : ps==ntk::InputPauseGate::State::Manual ? L"Paused manually"
             : waiting ? L"Waiting for input" : gate_.inputMissing() ? L"Signal lost" : L"Recording");
+        if(calibrating_&&taking)caption=L"Learning generator";
         if (taking&&!currentInput_.empty()) caption=currentInput_+L"  |  "+caption;
         SetWindowTextW(stateLabel_,caption.c_str());
     }
@@ -439,42 +528,47 @@ class Recorder {
             device_ = nullptr;
         }
         monitor_.close();
+        if(calibrating_){
+            calibrating_=false;
+            state_=State::Idle;
+            if(!calibrationReady_)liveClean_.resetFilters(rate_,true);
+            status(calibrationReady_?L"Generator profile ready. Press Record when ready.":L"Calibration ended without a new profile.");
+            showGeneratorButton();updateState();
+            if(closeAfterStop_)DestroyWindow(window_);
+            return;
+        }
         const bool safe = take_.finish();
+        const bool cleanValid=cleaningTake_&&liveClean_.finish(cleanupOptions())&&liveClean_.disk().size()==take_.size();
         if (!take_.name().empty()) status(
-            !safe || writeFailed_ ? L"Recording interrupted. Check the file in the recording folder." :
-            take_.size() ? L"Saved " + take_.name().filename().wstring() :
-            L"No microphone audio was received. The file will be empty."
+            !safe || writeFailed_ ? L"Recording interrupted. Check the recording folder." :
+            !take_.size() ? L"No audio received. The WAV is empty." :
+            cleaningTake_&&!cleanValid ? L"Cleanup stopped. Original WAV kept; no cleaned export." :
+            L"Saved original WAV: " + take_.name().filename().wstring()
         );
         state_ = State::Idle;
 #ifdef NTK_MP3_USE_LAME
-        if(safe&&!writeFailed_&&take_.size()&&outputFormat_!=AudioFormat::Wav) {
-            const auto raw=take_.name();
+        if(safe&&!writeFailed_&&take_.size()&&(!cleaningTake_||cleanValid)&&outputFormat_!=AudioFormat::Wav) {
+            const auto source=cleanValid?liveClean_.disk().name():take_.name();
             const auto format=outputFormat_;
-            auto dest=raw;dest.replace_extension(format==AudioFormat::Mp3?L".mp3":format==AudioFormat::Aac?L".m4a":L".ogg");
+            auto dest=take_.name();dest.replace_extension(format==AudioFormat::Mp3?L".mp3":format==AudioFormat::Aac?L".m4a":L".ogg");
             try {
-                audioFuture_=std::async(std::launch::async,[raw,dest,format,mp3=mp3Bitrate_,aac=aacBitrate_,ogg=oggQuality_]{
+                audioFuture_=std::async(std::launch::async,[source,dest,format,removeScratch=cleanValid,mp3=mp3Bitrate_,aac=aacBitrate_,ogg=oggQuality_]{
                     try {
-                        if(format==AudioFormat::Mp3)return ntk::exportMp3(raw.wstring(),dest.wstring(),mp3);
-                        if(format==AudioFormat::Ogg)return ntk::exportOgg(raw.wstring(),dest.wstring(),ogg);
-                        const auto r=ntk::exportAac(raw.wstring(),dest.wstring(),aac);
-                        return ntk::Mp3ExportResult{r.ok,r.error};
+                        ntk::Mp3ExportResult result{false,{}};
+                        if(format==AudioFormat::Mp3)result=ntk::exportMp3(source.wstring(),dest.wstring(),mp3);
+                        else if(format==AudioFormat::Ogg)result=ntk::exportOgg(source.wstring(),dest.wstring(),ogg);
+                        else {const auto r=ntk::exportAac(source.wstring(),dest.wstring(),aac);result={r.ok,r.error};}
+                        if(result.ok&&removeScratch)DeleteFileW(source.c_str());
+                        if(!result.ok&&removeScratch)result.error+=L" Clean WAV is in Live cleanup recovery.";
+                        return result;
                     } catch(...){return ntk::Mp3ExportResult{false,L"Export failed. The original WAV was kept."};}
                 });
-                status(L"Original WAV saved. Preparing a separate audio export.");
-            } catch(...) {status(L"Original WAV saved. Could not start audio export.");}
+                status(cleanValid?L"Original WAV saved. Encoding the live-cleaned track.":L"Original WAV saved. Cleanup was off.");
+            } catch(...) {status(L"Could not start export. The WAV files were kept.");}
         }
 #endif
-        if (safe && !writeFailed_ && take_.size() && saveCleaned_) {
-            const auto raw=take_.name();
-            cleanTarget_=raw.parent_path()/(raw.stem().wstring()+L"-Clean.wav");
-            try {
-                cleanFuture_=std::async(std::launch::async,[raw,target=cleanTarget_,rate=rate_,size=take_.size(),
-                    options=ntk::CleanupOptions{voiceFirst_,humFilter_,autoLevel_}] {
-                    try { return ntk::createCleanedWav(raw,target,rate,size,options); } catch (...) { return false; }
-                });
-                status(L"Original WAV saved. Preparing a separate cleaned copy.");
-            } catch (...) { status(L"Original WAV saved. Could not start the cleaned copy."); }
-        }
+        cleaningTake_=false;
+        showGeneratorButton();
         updateState();
         if (closeAfterStop_ && !exportsPending()) DestroyWindow(window_);
     }
@@ -502,9 +596,10 @@ class Recorder {
         if(f.write(record.data(),static_cast<DWORD>(record.size())))FlushFileBuffers(f.get());
     }
     void saveSnapshot() {
-        if(choosingSnapshot_||snapshot_.valid()||!take_.size()||(state_!=State::Running&&state_!=State::Paused)) return;
-        const auto original=take_.name();
-        const auto bytes=take_.size(), rate=rate_;
+        const auto& source=snapshotSource();
+        if(calibrating_||choosingSnapshot_||snapshot_.valid()||!source.size()||(state_!=State::Running&&state_!=State::Paused)) return;
+        const auto original=source.name();
+        const auto bytes=source.size(), rate=rate_;
         auto suggestion=original.stem().wstring()+L"-Live.wav";
         std::array<wchar_t,32768> filename{};
         std::copy(suggestion.begin(),suggestion.end(),filename.begin());
@@ -514,7 +609,7 @@ class Recorder {
         const auto initial=original.parent_path();opts.lpstrInitialDir=initial.c_str();
         opts.Flags=OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
         choosingSnapshot_=true;const auto ok=GetSaveFileNameW(&opts);choosingSnapshot_=false;
-        if(!ok)return;
+        if(!ok||(state_!=State::Running&&state_!=State::Paused)||snapshotSource().name()!=original)return;
         try {
             snapshot_=std::async(std::launch::async,[original,target=fs::path(filename.data()),rate,bytes]{
                 try{return ntk::liveCopy(original,target,rate,bytes);}catch(...){return false;}
@@ -586,6 +681,26 @@ class Recorder {
         const auto length = std::min<DWORD>(header->dwBytesRecorded, header->dwBufferLength) & ~1u;
         const bool taking=state_==State::Running||state_==State::Paused;
         const auto now=GetTickCount64();
+        if(calibrating_){
+            if(length&&taking&&!drainingInput_){
+                for(unsigned i=0;i<length/2u;++i){
+                    peak_=(std::max)(peak_,std::abs(static_cast<int>(iter->samples[i])));
+                    iter->samples[i]=ntk::recordingSample(iter->samples[i],recordingGain_).value;
+                }
+                liveClean_.calibrate(iter->samples.data(),length/2u);
+                if(!liveClean_.learning()){
+                    calibrationReady_=liveClean_.trained();
+                    stop();return;
+                }
+            }
+            if(taking&&!drainingInput_){
+                header->dwBytesRecorded=0;
+                if(waveInAddBuffer(device_,header,sizeof(WAVEHDR))==MMSYSERR_NOERROR){
+                    iter->queued=true;++pending_;
+                }else stop();
+            }
+            finishIfReady();return;
+        }
         if(length&&taking&&!drainingInput_) {
             int raw=0;
             for(unsigned i=0;i<length/2u;++i) raw=(std::max)(raw,std::abs(static_cast<int>(iter->samples[i])));
@@ -607,8 +722,23 @@ class Recorder {
                 for (unsigned i = 0; i < length / 2u; ++i)
                     peak_ = std::max(peak_, std::abs(static_cast<int>(iter->samples[i])));
                 SetWindowTextW(elapsed_, displayTime(take_.size() / 2u, rate_).c_str());
-                if (state_ == State::Running && listenRequested_
-                    && !monitor_.offer(iter->samples.data(),length/2u,monitorGain_,voiceFirst_,humFilter_,autoLevel_)) monitorUnavailable();
+                unsigned rendered=0;
+                if(cleaningTake_&&liveClean_.open()) {
+                    const bool learning=liveClean_.learning();
+                    rendered=liveClean_.put(iter->samples.data(),length/2u,cleanupOptions());
+                    if(liveClean_.failed()) status(L"Clean track stopped writing. Original WAV is still recording.");
+                    else if(learning&&!liveClean_.learning()) {
+                        showGeneratorButton();
+                        status(liveClean_.trained()?L"Generator profile ready. Clean track is recording.":L"No usable hum learned. Try again during a quiet moment.");
+                    }
+                }
+                if(state_==State::Running&&listenRequested_) {
+                    if(rendered) {
+                        if(!monitor_.offer(liveClean_.samples(),rendered,monitorGain_,false,false,false,true))monitorUnavailable();
+                    } else if(!cleaningTake_||liveClean_.failed()) {
+                        if(!monitor_.offer(iter->samples.data(),length/2u,monitorGain_,voiceFirst_,humFilter_,autoLevel_))monitorUnavailable();
+                    }
+                }
             }
         }
         if (taking && !drainingInput_ && state_!=State::Ending) {
@@ -622,7 +752,7 @@ class Recorder {
         }
         finishIfReady();
     }
-    void start() {
+    void start(bool calibration=false) {
         if (state_ != State::Idle || exportsPending() || folder_.empty()) return;
         MMRESULT result = MMSYSERR_BADDEVICEID;
         const auto selection=SendMessageW(input_,CB_GETCURSEL,0,0);
@@ -641,7 +771,7 @@ class Recorder {
         }
         wchar_t label[81]{};
         GetWindowTextW(name_, label, 81);
-        if (!take_.start(folder_, label, rate_)) {
+        if (!calibration&&!take_.start(folder_, label, rate_)) {
             waveInClose(device_); device_ = nullptr;
             status(L"Could not create a new WAV. Check the recording folder and free disk space.");
             return;
@@ -652,17 +782,35 @@ class Recorder {
         originalInterface_=inputInterface(device_);
         if(originalInterface_.empty()&&activeId!=WAVE_MAPPER)
             originalInterface_=inputInterface(reinterpret_cast<HWAVEIN>(static_cast<UINT_PTR>(activeId)));
+        const bool reuse=!originalInterface_.empty()&&calibrationInput_==originalInterface_&&calibrationRate_==rate_;
+        calibrationInput_=originalInterface_;calibrationRate_=rate_;
+        calibrating_=calibration;calibrationReady_=false;calibrationDeadline_=GetTickCount64()+8000;
+#ifdef NTK_MP3_USE_LAME
+        cleaningTake_=!calibrating_&&saveCleaned_&&outputFormat_!=AudioFormat::Wav;
+#else
+        cleaningTake_=false;
+#endif
+        if(cleaningTake_) liveClean_.start(take_.name(),rate_,reuse);
+        else liveClean_.resetFilters(rate_,reuse);
+        if(calibrating_) {
+            liveClean_.learn();humFilter_=true;SetWindowTextW(humButton_,L"Hum filter: On");
+        }
+        showGeneratorButton();
         gate_.reset(GetTickCount64(),pauseOptions_);
         gapCount_=0;drainingInput_=false;retryInputAt_=0;
         state_ = State::Running; writeFailed_ = false; clipHold_ = 0;
         livePeak_=0; peak_=0;
         SetWindowTextW(elapsed_, L"00:00:00"); updateState();
         if (!setupBuffers()) { stop(); return; }
-        status(L"Recording mono PCM directly to " + take_.name().filename().wstring());
-        if (listenRequested_ && !monitor_.open(rate_)) monitorUnavailable();
+        status(calibrating_?L"Keep speech and music quiet. Learning the generator for two seconds.":cleaningTake_?
+            (liveClean_.failed()?L"Could not start the clean track. Original WAV is recording.":
+             liveClean_.learning()?L"Learning generator hum. Keep the input quiet for two seconds.":
+             L"Writing clean audio and an original WAV backup.") :
+            L"Recording original WAV directly to disk.");
+        if (!calibrating_ && listenRequested_ && !monitor_.open(rate_)) monitorUnavailable();
     }
     void pause() {
-        if(state_!=State::Running&&state_!=State::Paused) return;
+        if(calibrating_||(state_!=State::Running&&state_!=State::Paused)) return;
         const auto now=GetTickCount64();
         using S=ntk::InputPauseGate::State;
         if(gate_.state()==S::Manual) {
@@ -713,7 +861,8 @@ public:
         voiceButton_ = widget(L"BUTTON", L"Voice First: On", WS_TABSTOP | BS_OWNERDRAW, VoicePreset);
         humButton_ = widget(L"BUTTON", L"Hum filter: On", WS_TABSTOP | BS_OWNERDRAW, HumFilter);
         levelButton_ = widget(L"BUTTON", L"Auto level: On", WS_TABSTOP | BS_OWNERDRAW, AutoLevel);
-        cleanedButton_ = widget(L"BUTTON", L"Save cleaned copy: Off", WS_TABSTOP | BS_OWNERDRAW, SaveCleaned);
+        cleanedButton_ = widget(L"BUTTON", L"Live cleanup: On", WS_TABSTOP | BS_OWNERDRAW, SaveCleaned);
+        learnGenerator_=widget(L"BUTTON", L"Learn generator hum", WS_TABSTOP | BS_OWNERDRAW, LearnGenerator);
         pauseDisconnectButton_=widget(L"BUTTON",L"Auto disconnect: Off",WS_TABSTOP|BS_OWNERDRAW,PauseDisconnect);
         pauseSilenceButton_=widget(L"BUTTON",L"Auto silence: Off",WS_TABSTOP|BS_OWNERDRAW,PauseSilence);
         silenceWaitButton_=widget(L"BUTTON",L"Silence wait: 3 s",WS_TABSTOP|BS_OWNERDRAW,SilenceWait);
@@ -779,7 +928,7 @@ public:
 #ifdef NTK_MP3_USE_LAME
         show(formatButton_,options);show(rateButton_,options);
 #endif
-        for(auto h:{label_,name_,inputLabel_,input_,themeButton_,humButton_,levelButton_,cleanedButton_,pauseDisconnectButton_,pauseSilenceButton_,silenceWaitButton_})show(h,options);
+        for(auto h:{label_,name_,inputLabel_,input_,themeButton_,humButton_,levelButton_,cleanedButton_,learnGenerator_,pauseDisconnectButton_,pauseSilenceButton_,silenceWaitButton_})show(h,options);
         for(auto h:{recordingLabel_,recordingGainWidget_,gainLabel_,gain_,listen_,voiceButton_})show(h,studio);
         move(brand_,p,16,width-110,24); move(settings_,q-100,8,100,34);
         const int statusTop=mini_?17:64;
@@ -807,7 +956,8 @@ public:
             move(themeButton_,p+8,494,half-8,34);move(cleanedButton_,p+half+12,494,half-8,34);
             move(humButton_,p+8,536,half-8,34);move(levelButton_,p+half+12,536,half-8,34);
             move(pauseDisconnectButton_,p+8,578,half-8,34);move(pauseSilenceButton_,p+half+12,578,half-8,34);
-            move(silenceWaitButton_,p+8,617,half-8,30);
+            move(silenceWaitButton_,p+8,617,half-8,31);
+            move(learnGenerator_,p+half+12,617,half-8,31);
 #ifdef NTK_MP3_USE_LAME
             move(formatButton_,p+8,658,half-8,33);move(rateButton_,p+half+12,658,half-8,33);
 #endif
@@ -832,9 +982,25 @@ public:
             autoLevel_=!autoLevel_; SetWindowTextW(levelButton_,autoLevel_?L"Auto level: On":L"Auto level: Off");
             InvalidateRect(levelButton_,nullptr,TRUE); break;
         case SaveCleaned:
+            if(state_!=State::Idle||exportsPending())break;
             saveCleaned_=!saveCleaned_;
-            SetWindowTextW(cleanedButton_,saveCleaned_?L"Save cleaned copy: On":L"Save cleaned copy: Off");
+            SetWindowTextW(cleanedButton_,saveCleaned_?L"Live cleanup: On":L"Live cleanup: Off");
             InvalidateRect(cleanedButton_,nullptr,TRUE); break;
+        case LearnGenerator:
+            if(state_==State::Idle&&!exportsPending()){
+                if(!saveCleaned_){saveCleaned_=true;SetWindowTextW(cleanedButton_,L"Live cleanup: On");}
+#ifdef NTK_MP3_USE_LAME
+                if(outputFormat_==AudioFormat::Wav){
+                    status(L"Choose MP3, AAC or Ogg for live cleanup. WAV only keeps raw audio.");
+                    break;
+                }
+#endif
+                start(true);
+            } else if(state_==State::Running&&liveClean_.open()&&!liveClean_.learning()){
+                liveClean_.learn();humFilter_=true;SetWindowTextW(humButton_,L"Hum filter: On");
+                status(L"Learning generator hum. Keep speech and music quiet for two seconds.");
+            }
+            showGeneratorButton();break;
 #ifdef NTK_MP3_USE_LAME
         case OutputFormat: case Mp3Rate: {
             const bool choosingFormat=id==OutputFormat;
@@ -962,7 +1128,8 @@ public:
             else if (reinterpret_cast<HWND>(l) == recordingGainWidget_) readRecordingLevel();
             return 0;
         case WM_TIMER: {
-            if(state_==State::Running||state_==State::Paused) {
+            if(calibrating_&&state_==State::Running&&GetTickCount64()>=calibrationDeadline_)stop();
+            if(!calibrating_&&(state_==State::Running||state_==State::Paused)) {
                 const auto now=GetTickCount64();
                 const auto events=gate_.tick(now);
                 gateEvents(events);
@@ -971,7 +1138,7 @@ public:
             }
             if(snapshot_.valid()&&snapshot_.wait_for(std::chrono::seconds(0))==std::future_status::ready)
                 status(snapshot_.get()?L"Live copy saved.":L"Live copy failed or already exists. Your original is unchanged.");
-            EnableWindow(liveCopyButton_,!snapshot_.valid()&&!choosingSnapshot_&&take_.size()&&
+            EnableWindow(liveCopyButton_,!calibrating_&&!snapshot_.valid()&&!choosingSnapshot_&&snapshotSource().size()&&
                 (state_==State::Running||state_==State::Paused));
             livePeak_=static_cast<float>(peak_)/32768.f;
             InvalidateRect(window_,&graph_,FALSE);
@@ -980,17 +1147,10 @@ public:
             SetWindowTextW(clippingLabel_,clipHold_ ? L"CLIPPING" : L"");
             if (clipHold_) --clipHold_;
             if (state_ == State::Ending) finishIfReady();
-            if (cleanFuture_.valid() && cleanFuture_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
-                const auto ok=cleanFuture_.get();
-                status(ok?L"Saved original WAV and "+cleanTarget_.filename().wstring():
-                    L"Could not save the cleaned copy. Your original WAV is intact.");
-                updateState();
-                if(closeAfterStop_&&!exportsPending()){DestroyWindow(window_);return 0;}
-            }
 #ifdef NTK_MP3_USE_LAME
             if(audioFuture_.valid()&&audioFuture_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
                 const auto result=audioFuture_.get();
-                status(result.ok?L"Audio export saved alongside the original WAV.":result.error);
+                status(result.ok?L"Audio export saved alongside the raw WAV.":result.error);
                 updateState();
                 if(closeAfterStop_&&!exportsPending()){DestroyWindow(window_);return 0;}
             }
@@ -1053,9 +1213,51 @@ int cleanupSelfTest(const fs::path& directory) {
     }
     return 13;
 }
+int liveCleanSelfTest(const fs::path& directory) {
+    constexpr unsigned rate=48000;
+    constexpr ntk::CleanupOptions options{false,true,false};
+    DiskTake raw;
+    if(!raw.start(directory,L"Live cleanup check",rate))return 51;
+    LiveCleanTake live;
+    live.resetFilters(rate,false);
+    live.learn();
+    std::array<int16_t,960> block{};
+    constexpr double pi=3.14159265358979323846;
+    const auto fill=[&](unsigned start,bool speech){
+        for(unsigned i=0;i<block.size();++i){
+            const double t=static_cast<double>(start+i)/rate;
+            block[i]=static_cast<int16_t>(1100*std::sin(2*pi*1600*t)+780*std::sin(2*pi*1740*t)
+                +(speech?2700*std::sin(2*pi*420*t):0));
+        }
+    };
+    for(unsigned at=0;at<2*rate;at+=static_cast<unsigned>(block.size())){
+        fill(at,false);live.calibrate(block.data(),static_cast<unsigned>(block.size()));
+    }
+    if(!live.trained()||!live.start(raw.name(),rate,true))return 52;
+    for(unsigned at=0;at<2*rate;at+=static_cast<unsigned>(block.size())){
+        fill(at,true);
+        if(!raw.append(block.data(),sizeof block))return 53;
+        live.put(block.data(),static_cast<unsigned>(block.size()),options);
+        if(live.failed())return 54;
+        if(at==rate){
+            const auto& partial=live.disk();
+            if(!partial.size()||!ntk::liveCopy(partial.name(),directory/L"Clean live snapshot.wav",rate,partial.size()))return 55;
+        }
+    }
+    if(!raw.finish()||!live.finish(options)||live.disk().size()!=raw.size())return 56;
+#ifdef NTK_MP3_USE_LAME
+    auto mp3=raw.name();mp3.replace_extension(L".mp3");
+    if(!ntk::exportMp3(live.disk().name().wstring(),mp3.wstring()).ok)return 57;
+#endif
+    return 0;
+}
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show) {
     int argc=0;
     if (auto argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+        if(argc==3&&std::wstring_view(argv[1])==L"--self-test-live-clean"){
+            const fs::path folder(argv[2]);LocalFree(argv);
+            try {return liveCleanSelfTest(folder);}catch(...){return 58;}
+        }
         if (argc == 3 && std::wstring_view(argv[1]) == L"--self-test-snapshot") {
             const fs::path folder(argv[2]);LocalFree(argv);
             try {return snapshotSelfTest(folder);}catch(...){return 36;}

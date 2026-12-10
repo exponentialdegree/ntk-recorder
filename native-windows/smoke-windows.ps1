@@ -26,6 +26,17 @@ if ($cleanRun.ExitCode -ne 0) { throw "Cleaned WAV test exited with $($cleanRun.
 python -c "import sys,pathlib,wave,struct; p=pathlib.Path(sys.argv[1]); raw=list(p.glob('Road-Test-Session_*.wav')); c=list(p.glob('Processed test.wav')); assert len(raw)==len(c)==1 and not list(p.glob('*.partial')); r=wave.open(str(raw[0])); w=wave.open(str(c[0])); assert r.getparams()==w.getparams(); assert r.readframes(4800)==struct.pack('<h',1234)*4800; assert w.readframes(4800)!=struct.pack('<h',1234)*4800" $cleanDir
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host 'Verified optional cleaned copy is separate and preserves the original WAV.'
+$liveCleanDir = Join-Path $base 'Live cleanup with raw backup'
+$liveCleanCheck = Start-Process -FilePath $singleExe -ArgumentList "--self-test-live-clean `"$liveCleanDir`"" -Wait -PassThru
+if ($liveCleanCheck.ExitCode -ne 0) { throw "Live cleanup test exited with $($liveCleanCheck.ExitCode)." }
+$decoder = & (Join-Path $PSScriptRoot 'ci-mp3-decoder.ps1')
+$cleanMp3 = @(Get-ChildItem -LiteralPath $liveCleanDir -Filter '*.mp3')
+if ($cleanMp3.Count -ne 1) { throw 'The actual EXE did not encode the cleaned MP3.' }
+$decodedClean = Join-Path $liveCleanDir 'Decoded MP3.pcm'
+& $decoder -nostdin -y -v error -xerror -i $cleanMp3[0].FullName -f s16le $decodedClean
+if ($LASTEXITCODE -ne 0) { throw 'Could not independently decode the cleaned MP3.' }
+& python (Join-Path $PSScriptRoot 'check-live-clean.py') $liveCleanDir
+if ($LASTEXITCODE -ne 0) { throw 'Live cleaned WAV, raw backup, or MP3 content check failed.' }
 $snapDir = Join-Path $base 'Live snapshot audio'
 $snapRun = Start-Process -FilePath $singleExe -ArgumentList "--self-test-snapshot `"$snapDir`"" -WorkingDirectory $base -Wait -PassThru
 if ($snapRun.ExitCode -ne 0) { throw "Live snapshot test exited with $($snapRun.ExitCode)." }
@@ -112,8 +123,9 @@ public static class RecorderStudioCheck {
   Invoke-RecorderControl 'Hum filter: Off'
   Invoke-RecorderControl 'Auto level: On'
   Invoke-RecorderControl 'Auto level: Off'
-  Invoke-RecorderControl 'Save cleaned copy: Off'
-  Invoke-RecorderControl 'Save cleaned copy: On'
+  $null = Find-RecorderControl 'Learn generator hum'
+  Invoke-RecorderControl 'Live cleanup: On'
+  Invoke-RecorderControl 'Live cleanup: Off'
   # Default on a clean runner is System. A local run may have a remembered choice.
   $themeOrder = @('Theme: System', 'Theme: Light', 'Theme: Dark')
   $initial = $themeOrder | Where-Object { [RecorderStudioCheck]::Child($window, $_) -ne [IntPtr]::Zero }
