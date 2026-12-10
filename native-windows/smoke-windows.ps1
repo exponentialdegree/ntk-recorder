@@ -31,6 +31,11 @@ $snapRun = Start-Process -FilePath $singleExe -ArgumentList "--self-test-snapsho
 if ($snapRun.ExitCode -ne 0) { throw "Live snapshot test exited with $($snapRun.ExitCode)." }
 python -c "import sys,pathlib,wave,struct; p=pathlib.Path(sys.argv[1]); a=wave.open(str(next(p.glob('Live-take*.wav')))); b=wave.open(str(p/'Snapshot.wav')); assert a.getnframes()==1440 and b.getnframes()==480; assert a.readframes(480)==b.readframes(480)==struct.pack('<h',1234)*480; assert not list(p.glob('*.partial'))" $snapDir
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$encodeDir = Join-Path $base 'MP3 through Recorder'
+$encode = Start-Process -FilePath $singleExe -ArgumentList "--self-test-mp3 `"$encodeDir`"" -WorkingDirectory $base -Wait -PassThru
+if ($encode.ExitCode -ne 0) { throw "Recorder EXE MP3 test exited with $($encode.ExitCode)." }
+& ffmpeg -nostdin -v error -xerror -i (Join-Path $encodeDir 'Recorder-128.mp3') -f null NUL
+if ($LASTEXITCODE -ne 0) { throw 'The MP3 produced by the actual Recorder did not decode.' }
 $gui = Start-Process -FilePath $singleExe -WorkingDirectory $base -PassThru
 try {
   $visible = $false
@@ -94,6 +99,9 @@ public static class RecorderStudioCheck {
   Invoke-RecorderControl 'Voice First: On'
   Invoke-RecorderControl 'Voice First: Off'
   Invoke-RecorderControl 'Settings'
+  $null = Find-RecorderControl 'MP3: 128 kbps'
+  Invoke-RecorderControl 'Save: MP3 + WAV'
+  Invoke-RecorderControl 'Save: WAV only'
   $null = Find-RecorderControl 'Auto disconnect: Off'
   $null = Find-RecorderControl 'Auto silence: Off'
   Invoke-RecorderControl 'Auto silence: Off'

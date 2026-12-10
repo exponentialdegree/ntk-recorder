@@ -22,8 +22,16 @@ cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /Fo"build\speech_cleanup_te
 build\speech_cleanup_test.exe || exit /b 1
 cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /Fo"build\input_pause_test.obj" /Fe"build\input_pause_test.exe" input_pause_test.cpp || exit /b 1
 build\input_pause_test.exe || exit /b 1
-cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /Fo"build\mp3_export_test.obj" /Fe"build\mp3_export_test.exe" mp3_export_test.cpp ole32.lib || exit /b 1
+set "MP3_FLAGS="
+set "MP3_LIB="
+if not "%NTK_LAME_ENABLED%"=="0" (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0build-lame.ps1" "%NTK_LAME_SOURCE%" || exit /b 1
+  set "MP3_FLAGS=/DNTK_MP3_USE_LAME /Ibuild\lame-3.100\include"
+  set "MP3_LIB=build\libmp3lame-static.lib"
+)
+cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /Fo"build\mp3_export_test.obj" /Fe"build\mp3_export_test.exe" %MP3_FLAGS% mp3_export_test.cpp ole32.lib %MP3_LIB% || exit /b 1
+if "%GITHUB_ACTIONS%"=="true" if defined MP3_LIB powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0smoke-mp3.ps1" || exit /b 1
 rc /nologo /fo "build\app.res" app.rc || exit /b 1
-cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /DUNICODE /D_UNICODE /Fo"build\recorder.obj" /Fe"build\NTK Recorder Native.exe" recorder.cpp build\app.res /link /MACHINE:X64 /SUBSYSTEM:WINDOWS /MANIFEST:NO || exit /b 1
+cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /DUNICODE /D_UNICODE /Fo"build\recorder.obj" /Fe"build\NTK Recorder Native.exe" %MP3_FLAGS% recorder.cpp build\app.res %MP3_LIB% /link /MACHINE:X64 /SUBSYSTEM:WINDOWS /MANIFEST:NO || exit /b 1
 dumpbin /nologo /dependents "build\NTK Recorder Native.exe" > build\native-dependencies.txt || exit /b 1
 popd

@@ -13,6 +13,12 @@
 #include <cstring>
 #include <string>
 
+// Optional, explicitly linked LAME backend. A redistributed static build needs
+// LGPL notices, exact matching LAME source and user-relinkable application objects.
+#ifdef NTK_MP3_USE_LAME
+#include <lame.h>
+#endif
+
 namespace ntk {
 inline constexpr unsigned kDefaultMp3Kbps = 128;
 inline constexpr std::array<unsigned, 5> kMp3Bitrates{96,128,192,256,320};
@@ -160,12 +166,15 @@ inline Mp3ExportResult write(const File& input, Source source, const wchar_t* te
         FAILED(hr = audio->GetMediaTypeHandler(&media.p)) ||
         FAILED(hr = media->SetCurrentMediaType(outputType.p)))
         return failure(L"Cannot configure the existing Windows MP3 stream", hr);
-    if (FAILED(hr = mf.createWriter(sink.p, nullptr, &writer.p)) ||
-        FAILED(hr = mf.createType(&inputType.p)) ||
-        FAILED(hr = mf.initType(inputType.p, &pcm, sizeof pcm)) ||
-        FAILED(hr = writer->SetInputMediaType(index, inputType.p, nullptr)) ||
-        FAILED(hr = writer->BeginWriting()))
-        return failure(L"The Windows MP3 encoder could not start with this preset", hr);
+    if (FAILED(hr = mf.createWriter(sink.p, nullptr, &writer.p)))
+        return failure(L"Cannot create the MP3 sink writer", hr);
+    if (FAILED(hr = mf.createType(&inputType.p)) ||
+        FAILED(hr = mf.initType(inputType.p, &pcm, sizeof pcm)))
+        return failure(L"Cannot prepare the 16-bit mono input media type", hr);
+    if (FAILED(hr = writer->SetInputMediaType(index, inputType.p, nullptr)))
+        return failure(L"The Windows MP3 encoder did not accept the PCM input format for this preset", hr);
+    if (FAILED(hr = writer->BeginWriting()))
+        return failure(L"The Windows MP3 encoder could not begin writing this preset", hr);
     constexpr DWORD limit = 32768;
     DWORD remaining = source.bytes;
     LONGLONG at = 0;
@@ -193,6 +202,62 @@ inline Mp3ExportResult write(const File& input, Source source, const wchar_t* te
     if (FAILED(hr = writer->Finalize())) return failure(L"Cannot finalize the MP3", hr);
     return {true, {}};
 }
+#ifdef NTK_MP3_USE_LAME
+// The same bounded streaming loop can be exercised with in-memory test I/O.
+template<typename ReadPcm, typename WriteMp3>
+const wchar_t* encodeLame(std::uint32_t samples, unsigned rate, unsigned kbps,
+                         ReadPcm&& readPcm, WriteMp3&& writeMp3) {
+    struct Encoder {
+        lame_t handle = lame_init();
+        ~Encoder() { if (handle) lame_close(handle); }
+    } encoder;
+    const auto lame = encoder.handle;
+    if (!lame) return L"Cannot allocate the MP3 encoder";
+    lame_set_write_id3tag_automatic(lame, 0);
+    // Raw CBR MPEG stream: no leading VBR tag with a different bitrate.
+    if (lame_set_bWriteVbrTag(lame, 0) < 0 || lame_set_num_samples(lame, samples) < 0 ||
+        lame_set_num_channels(lame, 1) < 0 || lame_set_mode(lame, MONO) < 0 ||
+        lame_set_in_samplerate(lame, static_cast<int>(rate)) < 0 ||
+        lame_set_out_samplerate(lame, static_cast<int>(rate)) < 0 ||
+        lame_set_VBR(lame, vbr_off) < 0 || lame_set_brate(lame, static_cast<int>(kbps)) < 0 ||
+        lame_set_quality(lame, 2) < 0 || lame_init_params(lame) < 0)
+        return L"The MP3 encoder did not accept this preset";
+    static_assert(sizeof(short) == 2, "LAME expects signed 16-bit PCM");
+    std::array<short, 4096> pcm{};
+    // LAME's documented per-call upper bound is 1.25 * samples + 7200.
+    std::array<unsigned char, pcm.size()*5/4+7200> mp3{};
+    while (samples) {
+        const auto count = (std::min)(samples, static_cast<std::uint32_t>(pcm.size()));
+        if (!readPcm(pcm.data(), count)) return L"Cannot read all of the WAV";
+        // For mono the right channel is ignored. Pass a valid buffer defensively.
+        const int written = lame_encode_buffer(lame, pcm.data(), pcm.data(),
+                                                static_cast<int>(count), mp3.data(), static_cast<int>(mp3.size()));
+        if (written < 0) return L"Cannot encode MP3 audio";
+        if (written && !writeMp3(mp3.data(), static_cast<unsigned>(written))) return L"Cannot write MP3 audio";
+        samples -= count;
+    }
+    const auto written = lame_encode_flush(lame, mp3.data(), static_cast<int>(mp3.size()));
+    if (written < 0) return L"Cannot finish MP3 encoding";
+    if (written && !writeMp3(mp3.data(), static_cast<unsigned>(written))) return L"Cannot write final MP3 audio";
+    return nullptr;
+}
+inline Mp3ExportResult writeLame(const File& input, Source source, const wchar_t* temporary, unsigned kbps) {
+    const File output(CreateFileW(temporary, GENERIC_WRITE, 0, nullptr, TRUNCATE_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (output.h == INVALID_HANDLE_VALUE)
+        return failure(L"Cannot open the temporary MP3", HRESULT_FROM_WIN32(GetLastError()));
+    const auto error = encodeLame(source.bytes/2, source.rate, kbps,
+        [&](short* p, unsigned count) { return input.read(p, count*2); },
+        [&](const unsigned char* p, unsigned count) {
+            DWORD saved = 0;
+            return WriteFile(output.h, p, count, &saved, nullptr) && saved == count;
+        });
+    if (error) return {false, std::wstring(error) + L". The WAV was kept."};
+    if (!FlushFileBuffers(output.h))
+        return failure(L"Cannot save the MP3 audio to disk", HRESULT_FROM_WIN32(GetLastError()));
+    return {true, {}};
+}
+#endif
 inline bool verifyOutput(const wchar_t* path, unsigned kbps, unsigned rate) {
     File file(CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
     BYTE buf[10]{};
@@ -238,7 +303,11 @@ inline Mp3ExportResult exportMp3(const std::wstring& wav, const std::wstring& mp
     if (!GetTempFileNameW(full, L"NTK", 0, temporary.path))
         return failure(L"Cannot create a temporary file for MP3 export", HRESULT_FROM_WIN32(GetLastError()));
     temporary.owned = true;
+#ifdef NTK_MP3_USE_LAME
+    const auto result = writeLame(input, src, temporary.path, kbps);
+#else
     const auto result = write(input, src, temporary.path, kbps);
+#endif
     if (!result.ok) return result;
     if (!verifyOutput(temporary.path, kbps, src.rate))
         return {false, L"The generated MP3 did not match the requested bitrate, rate or channel count. The WAV was kept."};

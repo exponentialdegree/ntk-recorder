@@ -29,6 +29,9 @@
 #include "input_pause.hpp"
 #include "level_desk_meter.hpp"
 #include "live_copy.hpp"
+#ifdef NTK_MP3_USE_LAME
+#include "mp3_export.hpp"
+#endif
 
 #pragma comment(lib,"winmm.lib")
 #pragma comment(lib,"comctl32.lib")
@@ -43,7 +46,7 @@
 namespace fs = std::filesystem;
 using byte = uint8_t;
 constexpr wchar_t ClassName[] = L"NTKRecorderNativeWin32";
-enum IDs { Record = 101, Pause, Stop, Settings, Mini, OpenFolder, Listen, MonitorLevel, RecordingLevel, VoicePreset, ThemeSelector, RecordPage, HumFilter, AutoLevel, SaveCleaned, PauseDisconnect, PauseSilence, SilenceWait, MeterStyle, MeterPalette, SaveLiveCopy };
+enum IDs { Record = 101, Pause, Stop, Settings, Mini, OpenFolder, Listen, MonitorLevel, RecordingLevel, VoicePreset, ThemeSelector, RecordPage, HumFilter, AutoLevel, SaveCleaned, PauseDisconnect, PauseSilence, SilenceWait, MeterStyle, MeterPalette, SaveLiveCopy, OutputFormat, Mp3Rate };
 
 std::wstring displayTime(uint64_t frames, unsigned rate) {
     const auto seconds = (frames / std::max(1u, rate));
@@ -273,6 +276,19 @@ class Recorder {
 
     unsigned themeTick_ = 0;
     std::future<bool> cleanFuture_;
+#ifdef NTK_MP3_USE_LAME
+    std::future<ntk::Mp3ExportResult> mp3Future_;
+    HWND formatButton_=nullptr,rateButton_=nullptr;
+    unsigned mp3Bitrate_=ntk::kDefaultMp3Kbps;
+    bool mp3_=true;
+#endif
+    bool exportsPending() const {
+        return cleanFuture_.valid()
+#ifdef NTK_MP3_USE_LAME
+            ||mp3Future_.valid()
+#endif
+            ;
+    }
     bool saveCleaned_ = false;
     fs::path cleanTarget_;
     HFONT headingFont_ = nullptr, normalFont_ = nullptr, clockFont_ = nullptr;
@@ -344,10 +360,13 @@ class Recorder {
     }
     void status(const std::wstring& message) { SetWindowTextW(status_, message.c_str()); }
     void updateState() {
-        const bool idle = state_ == State::Idle && !cleanFuture_.valid();
+        const bool idle = state_ == State::Idle && !exportsPending();
         EnableWindow(record_, idle && !folder_.empty());
         EnableWindow(name_, idle);
         EnableWindow(input_, idle);
+#ifdef NTK_MP3_USE_LAME
+        EnableWindow(formatButton_,idle);EnableWindow(rateButton_,idle&&mp3_);
+#endif
         for(auto h:{pauseDisconnectButton_,pauseSilenceButton_,silenceWaitButton_})EnableWindow(h,idle);
         EnableWindow(pause_, state_ == State::Running || state_ == State::Paused);
         EnableWindow(stop_, state_ == State::Running || state_ == State::Paused);
@@ -356,7 +375,7 @@ class Recorder {
         const bool taking=state_==State::Running||state_==State::Paused;
         const bool waiting=ps==ntk::InputPauseGate::State::AutoSilence||ps==ntk::InputPauseGate::State::AutoDisconnect;
         SetWindowTextW(pause_,taking&&!gate_.shouldWrite()?L"Resume":L"Pause");
-        auto caption = std::wstring(!taking?(state_==State::Ending||cleanFuture_.valid()?L"Saving":L"Standby")
+        auto caption = std::wstring(!taking?(state_==State::Ending||exportsPending()?L"Saving":L"Standby")
             : ps==ntk::InputPauseGate::State::Manual ? L"Paused manually"
             : waiting ? L"Waiting for input" : gate_.inputMissing() ? L"Signal lost" : L"Recording");
         if (taking&&!currentInput_.empty()) caption=currentInput_+L"  |  "+caption;
@@ -408,6 +427,19 @@ class Recorder {
             L"No microphone audio was received. The file will be empty."
         );
         state_ = State::Idle;
+#ifdef NTK_MP3_USE_LAME
+        if(safe&&!writeFailed_&&take_.size()&&mp3_) {
+            const auto raw=take_.name();
+            auto dest=raw;dest.replace_extension(L".mp3");
+            try {
+                mp3Future_=std::async(std::launch::async,[raw,dest,kbps=mp3Bitrate_]{
+                    try{return ntk::exportMp3(raw.wstring(),dest.wstring(),kbps);}
+                    catch(...){return ntk::Mp3ExportResult{false,L"MP3 export failed. The original WAV was kept."};}
+                });
+                status(L"Original WAV saved. Preparing a separate MP3.");
+            } catch(...) {status(L"Original WAV saved. Could not start MP3 export.");}
+        }
+#endif
         if (safe && !writeFailed_ && take_.size() && saveCleaned_) {
             const auto raw=take_.name();
             cleanTarget_=raw.parent_path()/(raw.stem().wstring()+L"-Clean.wav");
@@ -420,7 +452,7 @@ class Recorder {
             } catch (...) { status(L"Original WAV saved. Could not start the cleaned copy."); }
         }
         updateState();
-        if (closeAfterStop_ && !cleanFuture_.valid()) DestroyWindow(window_);
+        if (closeAfterStop_ && !exportsPending()) DestroyWindow(window_);
     }
     void stop() {
         if (state_ == State::Ending || state_ == State::Idle) return;
@@ -567,7 +599,7 @@ class Recorder {
         finishIfReady();
     }
     void start() {
-        if (state_ != State::Idle || cleanFuture_.valid() || folder_.empty()) return;
+        if (state_ != State::Idle || exportsPending() || folder_.empty()) return;
         MMRESULT result = MMSYSERR_BADDEVICEID;
         const auto selection=SendMessageW(input_,CB_GETCURSEL,0,0);
         const auto inputDevice=selection<=0 ? WAVE_MAPPER : static_cast<UINT>(SendMessageW(input_,CB_GETITEMDATA,selection,0));
@@ -663,6 +695,10 @@ public:
         silenceWaitButton_=widget(L"BUTTON",L"Silence wait: 3 s",WS_TABSTOP|BS_OWNERDRAW,SilenceWait);
         meterStyleButton_=widget(L"BUTTON",L"Meter: Studio Bar",WS_TABSTOP|BS_OWNERDRAW,MeterStyle);
         meterPaletteButton_=widget(L"BUTTON",L"Palette: Gold",WS_TABSTOP|BS_OWNERDRAW,MeterPalette);
+#ifdef NTK_MP3_USE_LAME
+        formatButton_=widget(L"BUTTON",L"Save: MP3 + WAV",WS_TABSTOP|BS_OWNERDRAW,OutputFormat);
+        rateButton_=widget(L"BUTTON",L"MP3: 128 kbps",WS_TABSTOP|BS_OWNERDRAW,Mp3Rate);
+#endif
         liveCopyButton_=widget(L"BUTTON",L"Save live copy",WS_TABSTOP|BS_OWNERDRAW,SaveLiveCopy);
         visualLabel_ = widget(L"STATIC", L"LIVE INPUT LEVEL", SS_LEFT);
         formatLabel_ = widget(L"STATIC", L"WAV   /   ORIGINAL", SS_RIGHT);
@@ -711,11 +747,14 @@ public:
         sidebar_={};
         tray_={p-5,mini_?6:49,q+5,mini_?241:290};
         graph_={p+8,mini_?111:140,q-8,mini_?221:239};
-        footer_=mini_ ? RECT{} : RECT{p-5,347,q+5,options?663:628};
+        footer_=mini_ ? RECT{} : RECT{p-5,347,q+5,options?706:628};
         for(auto h:{brand_,settings_}) show(h,!mini_);
         show(folderButton_,studio);show(liveCopyButton_,!options);show(meterStyleButton_,studio);show(meterPaletteButton_,studio);
         show(visualLabel_,false);show(clippingLabel_,false);
         for(auto h:{title_,subtitle_,recordPage_,folderLabel_,formatLabel_,meter_,warning_}) show(h,false);
+#ifdef NTK_MP3_USE_LAME
+        show(formatButton_,options);show(rateButton_,options);
+#endif
         for(auto h:{label_,name_,inputLabel_,input_,themeButton_,humButton_,levelButton_,cleanedButton_,pauseDisconnectButton_,pauseSilenceButton_,silenceWaitButton_})show(h,options);
         for(auto h:{recordingLabel_,recordingGainWidget_,gainLabel_,gain_,listen_,voiceButton_})show(h,studio);
         move(brand_,p,16,width-110,24); move(settings_,q-100,8,100,34);
@@ -745,6 +784,9 @@ public:
             move(humButton_,p+8,536,half-8,34);move(levelButton_,p+half+12,536,half-8,34);
             move(pauseDisconnectButton_,p+8,578,half-8,34);move(pauseSilenceButton_,p+half+12,578,half-8,34);
             move(silenceWaitButton_,p+8,617,half-8,30);
+#ifdef NTK_MP3_USE_LAME
+            move(formatButton_,p+8,658,half-8,33);move(rateButton_,p+half+12,658,half-8,33);
+#endif
         }
         InvalidateRect(window_,nullptr,TRUE);
     }
@@ -769,6 +811,30 @@ public:
             saveCleaned_=!saveCleaned_;
             SetWindowTextW(cleanedButton_,saveCleaned_?L"Save cleaned copy: On":L"Save cleaned copy: Off");
             InvalidateRect(cleanedButton_,nullptr,TRUE); break;
+#ifdef NTK_MP3_USE_LAME
+        case OutputFormat:
+            if(state_!=State::Idle||exportsPending())break;
+            mp3_=!mp3_;
+            SetWindowTextW(formatButton_,mp3_?L"Save: MP3 + WAV":L"Save: WAV only");
+            updateState();break;
+        case Mp3Rate:
+            if(state_!=State::Idle||exportsPending()||!mp3_)break;
+            if(const auto menu=CreatePopupMenu()) {
+                for(unsigned i=0;i<ntk::kMp3Bitrates.size();++i) {
+                    const auto bitrate=ntk::kMp3Bitrates[i];
+                    const auto label=std::to_wstring(bitrate)+L" kbps";
+                    AppendMenuW(menu,MF_STRING|(mp3Bitrate_==bitrate?MF_CHECKED:0),i+1,label.c_str());
+                }
+                RECT r{};GetWindowRect(rateButton_,&r);
+                const auto selected=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,r.left,r.bottom,0,window_,nullptr);
+                DestroyMenu(menu);
+                if(selected&&selected<=ntk::kMp3Bitrates.size()) {
+                    mp3Bitrate_=ntk::kMp3Bitrates[selected-1];
+                    SetWindowTextW(rateButton_,(L"MP3: "+std::to_wstring(mp3Bitrate_)+L" kbps").c_str());
+                }
+            }
+            break;
+#endif
         case SaveLiveCopy: saveSnapshot();break;
         case MeterStyle: case MeterPalette: {
             const bool meter=id==MeterStyle;
@@ -857,7 +923,7 @@ public:
         }
         case WM_GETMINMAXINFO: {
             auto* minmax = reinterpret_cast<MINMAXINFO*>(l);
-            minmax->ptMinTrackSize = mini_ ? POINT{320,438} : POINT{435,736};
+            minmax->ptMinTrackSize = mini_ ? POINT{320,438} : POINT{435,760};
             return 0;
         }
         case WM_COMMAND: if (HIWORD(w) == BN_CLICKED) command(LOWORD(w)); return 0;
@@ -890,13 +956,21 @@ public:
                 status(ok?L"Saved original WAV and "+cleanTarget_.filename().wstring():
                     L"Could not save the cleaned copy. Your original WAV is intact.");
                 updateState();
-                if(closeAfterStop_)DestroyWindow(window_);
+                if(closeAfterStop_&&!exportsPending()){DestroyWindow(window_);return 0;}
             }
+#ifdef NTK_MP3_USE_LAME
+            if(mp3Future_.valid()&&mp3Future_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
+                const auto result=mp3Future_.get();
+                status(result.ok?L"MP3 saved alongside the original WAV.":result.error);
+                updateState();
+                if(closeAfterStop_&&!exportsPending()){DestroyWindow(window_);return 0;}
+            }
+#endif
             return 0;
         }
         case WM_CLOSE:
-            if (cleanFuture_.valid()) {
-                closeAfterStop_=true; status(L"Original WAV saved. Recorder will close after the cleaned copy.");
+            if (exportsPending()) {
+                closeAfterStop_=true; status(L"Original WAV saved. Recorder will close when exports finish.");
             } else if (state_ == State::Idle) DestroyWindow(window_);
             else { closeAfterStop_ = true; stop(); }
             return 0;
@@ -957,6 +1031,18 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show) {
             const fs::path folder(argv[2]);LocalFree(argv);
             try {return snapshotSelfTest(folder);}catch(...){return 36;}
         }
+#ifdef NTK_MP3_USE_LAME
+        if (argc == 3 && std::wstring_view(argv[1]) == L"--self-test-mp3") {
+            const fs::path folder(argv[2]);LocalFree(argv);
+            try {
+                if(selfTest(folder)!=0)return 38;
+                for(const auto& e:fs::directory_iterator(folder)) if(e.path().extension()==L".wav") {
+                    return ntk::exportMp3(e.path().wstring(),(folder/L"Recorder-128.mp3").wstring()).ok?0:39;
+                }
+                return 40;
+            }catch(...){return 41;}
+        }
+#endif
         if (argc == 3 && std::wstring_view(argv[1]) == L"--self-test-cleanup") {
             const fs::path folder(argv[2]);
             LocalFree(argv);
@@ -979,7 +1065,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show) {
     cls.hbrBackground=reinterpret_cast<HBRUSH>(COLOR_WINDOW+1);
     if (!RegisterClassW(&cls)) return 1;
     auto window=CreateWindowExW(0,ClassName,L"NTK Recorder",WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT,CW_USEDEFAULT,478,770,nullptr,nullptr,instance,&app);
+        CW_USEDEFAULT,CW_USEDEFAULT,478,784,nullptr,nullptr,instance,&app);
     if (!window) return 2;
     ShowWindow(window,show); UpdateWindow(window);
     MSG message{};
