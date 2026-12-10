@@ -97,7 +97,9 @@ it is active. On Stop, the selected MP3 (128 kbps by default), AAC, or Ogg expor
 is encoded from the cleaned track; after a successful export the working cleaned
 WAV is removed. If export fails or power is lost, look in **Live cleanup
 recovery** for the partial or completed cleaned WAV. The original stays beside
-the compressed file. **WAV only** and **Live cleanup Off** keep raw audio.
+the compressed file. **WAV only** keeps raw audio only. Switch **Live cleanup**
+on or off during a take; the compressed track uses the setting from that point
+forward, and earlier audio stays unchanged.
 The live filter reduces learned steady noise; it cannot reliably isolate a
 speaker from loud instruments or suppress every kind of background sound.
 

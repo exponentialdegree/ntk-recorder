@@ -193,7 +193,12 @@ class LiveCleanTake {
     ntk::SpeechCleanup cleanup_;
     DiskTake disk_;
     std::array<std::int16_t,ntk::ChunkSamples> pcm_{};
-    std::size_t front_=0;
+    std::size_t front_=0, controlPosition_=0;
+    std::array<unsigned char,ntk::GeneratorDenoise::FFTSize> controls_{};
+    std::array<unsigned char,ntk::ChunkSamples> activeControls_{};
+    static unsigned char mask(ntk::CleanupOptions o) noexcept {
+        return static_cast<unsigned char>((o.voice?1u:0u)|(o.hum?2u:0u)|(o.autoLevel?4u:0u));
+    }
     bool open_=false, failed_=false;
 public:
     bool start(const fs::path& raw,unsigned rate,bool reuse) {
@@ -211,6 +216,7 @@ public:
         denoise_.reset(rate,reuse);
         cleanup_.reset(rate,false,false); voice_.reset(rate,false);
         front_=denoise_.latencySamples();
+        controlPosition_=0;controls_.fill(0);
     }
     bool trained() const noexcept { return denoise_.trained(); }
     bool learning() const noexcept { return denoise_.learning(); }
@@ -227,14 +233,29 @@ public:
     unsigned put(const std::int16_t* input,unsigned n,ntk::CleanupOptions options) {
         if(!open()||n>pcm_.size())return 0;
         if(input) std::copy_n(input,n,pcm_.begin()); else std::fill_n(pcm_.begin(),n,0);
-        denoise_.processAligned(pcm_.data(),n,options.hum);
+        const auto control=mask(options);
+        for(unsigned i=0;i<n;++i){
+            activeControls_[i]=controls_[controlPosition_];
+            controls_[controlPosition_]=control;
+            if(++controlPosition_==controls_.size())controlPosition_=0;
+        }
+        // The filter switch rides the same delay as its PCM, so an On press
+        // cannot clean an earlier recorded portion stored in the FIFO.
+        for(unsigned i=0;i<n;){
+            unsigned j=i+1;
+            const auto state=activeControls_[i];
+            while(j<n&&activeControls_[j]==state)++j;
+            auto* segment=pcm_.data()+i;
+            denoise_.processAligned(segment,j-i,(state&2)!=0);
+            cleanup_.process(segment,j-i,(state&2)!=0,(state&4)!=0);
+            voice_.process(segment,j-i,(state&1)!=0);
+            i=j;
+        }
         const auto skip=(std::min)(front_,static_cast<std::size_t>(n));
         front_-=skip;
         const auto audible=n-static_cast<unsigned>(skip);
         if(!audible)return 0;
         if(skip)std::move(pcm_.begin()+skip,pcm_.begin()+n,pcm_.begin());
-        cleanup_.process(pcm_.data(),audible,options.hum,options.autoLevel);
-        voice_.process(pcm_.data(),audible,options.voice);
         if(!disk_.append(pcm_.data(),audible*2u)){failed_=true;return 0;}
         return audible;
     }
@@ -386,7 +407,7 @@ class Recorder {
     std::wstring calibrationInput_;
     unsigned calibrationRate_=0;
     ULONGLONG calibrationDeadline_=0;
-    ntk::CleanupOptions cleanupOptions() const {return {voiceFirst_,humFilter_,autoLevel_};}
+    ntk::CleanupOptions cleanupOptions() const {return {saveCleaned_&&voiceFirst_,saveCleaned_&&humFilter_,saveCleaned_&&autoLevel_};}
     void showGeneratorButton() {
         SetWindowTextW(learnGenerator_,liveClean_.learning()?L"Listening for hum...":
             liveClean_.trained()?L"Relearn generator":L"Learn generator hum");
@@ -469,7 +490,7 @@ class Recorder {
         EnableWindow(record_, idle && !folder_.empty());
         EnableWindow(name_, idle);
         EnableWindow(input_, idle);
-        EnableWindow(cleanedButton_,idle);
+        EnableWindow(cleanedButton_,!calibrating_&&(idle||(state_==State::Running||state_==State::Paused)&&liveClean_.open()));
         EnableWindow(learnGenerator_,idle||(state_==State::Running&&liveClean_.open()));
 #ifdef NTK_MP3_USE_LAME
         EnableWindow(formatButton_,idle);EnableWindow(rateButton_,idle&&outputFormat_!=AudioFormat::Wav);
@@ -736,7 +757,7 @@ class Recorder {
                     if(rendered) {
                         if(!monitor_.offer(liveClean_.samples(),rendered,monitorGain_,false,false,false,true))monitorUnavailable();
                     } else if(!cleaningTake_||liveClean_.failed()) {
-                        if(!monitor_.offer(iter->samples.data(),length/2u,monitorGain_,voiceFirst_,humFilter_,autoLevel_))monitorUnavailable();
+                        if(!monitor_.offer(iter->samples.data(),length/2u,monitorGain_,saveCleaned_&&voiceFirst_,saveCleaned_&&humFilter_,saveCleaned_&&autoLevel_))monitorUnavailable();
                     }
                 }
             }
@@ -786,7 +807,7 @@ class Recorder {
         calibrationInput_=originalInterface_;calibrationRate_=rate_;
         calibrating_=calibration;calibrationReady_=false;calibrationDeadline_=GetTickCount64()+8000;
 #ifdef NTK_MP3_USE_LAME
-        cleaningTake_=!calibrating_&&saveCleaned_&&outputFormat_!=AudioFormat::Wav;
+        cleaningTake_=!calibrating_&&outputFormat_!=AudioFormat::Wav;
 #else
         cleaningTake_=false;
 #endif
@@ -805,7 +826,7 @@ class Recorder {
         status(calibrating_?L"Keep speech and music quiet. Learning the generator for two seconds.":cleaningTake_?
             (liveClean_.failed()?L"Could not start the clean track. Original WAV is recording.":
              liveClean_.learning()?L"Learning generator hum. Keep the input quiet for two seconds.":
-             L"Writing clean audio and an original WAV backup.") :
+             saveCleaned_?L"Live cleanup on. Original WAV is also recording.":L"Live cleanup off. Turn it on at any time.") :
             L"Recording original WAV directly to disk.");
         if (!calibrating_ && listenRequested_ && !monitor_.open(rate_)) monitorUnavailable();
     }
@@ -928,7 +949,8 @@ public:
 #ifdef NTK_MP3_USE_LAME
         show(formatButton_,options);show(rateButton_,options);
 #endif
-        for(auto h:{label_,name_,inputLabel_,input_,themeButton_,humButton_,levelButton_,cleanedButton_,learnGenerator_,pauseDisconnectButton_,pauseSilenceButton_,silenceWaitButton_})show(h,options);
+        for(auto h:{label_,name_,inputLabel_,input_,themeButton_,humButton_,levelButton_,learnGenerator_,pauseDisconnectButton_,pauseSilenceButton_,silenceWaitButton_})show(h,options);
+        show(cleanedButton_,true);
         for(auto h:{recordingLabel_,recordingGainWidget_,gainLabel_,gain_,listen_,voiceButton_})show(h,studio);
         move(brand_,p,16,width-110,24); move(settings_,q-100,8,100,34);
         const int statusTop=mini_?17:64;
@@ -944,6 +966,8 @@ public:
         move(miniButton_,q-106,mini_?354:635,106,37);
         move(folderButton_,p,635,width-114,37);
         move(liveCopyButton_,p,mini_?354:592,mini_?width-114:half,36);
+        if(mini_)move(cleanedButton_,p+8,224,width-16,22);
+        else if(studio)move(cleanedButton_,p+half+12,592,half-8,36);
         if(studio) {
             move(recordingLabel_,p+8,421,half-8,22);move(gainLabel_,p+half+12,421,half-8,22);
             move(recordingGainWidget_,p+8,446,half-8,29);move(gain_,p+half+12,446,half-8,29);
@@ -982,9 +1006,13 @@ public:
             autoLevel_=!autoLevel_; SetWindowTextW(levelButton_,autoLevel_?L"Auto level: On":L"Auto level: Off");
             InvalidateRect(levelButton_,nullptr,TRUE); break;
         case SaveCleaned:
-            if(state_!=State::Idle||exportsPending())break;
+            if(calibrating_||state_==State::Ending||exportsPending()||
+               (state_!=State::Idle&&!liveClean_.open()))break;
             saveCleaned_=!saveCleaned_;
             SetWindowTextW(cleanedButton_,saveCleaned_?L"Live cleanup: On":L"Live cleanup: Off");
+            status(saveCleaned_?(liveClean_.trained()?L"Cleanup on from here. The original WAV stays raw.":
+                L"Cleanup on. Use Learn generator hum for stronger suppression.") :
+                L"Live cleanup off. Audio passes through from here; earlier audio is unchanged.");
             InvalidateRect(cleanedButton_,nullptr,TRUE); break;
         case LearnGenerator:
             if(state_==State::Idle&&!exportsPending()){
@@ -1237,7 +1265,7 @@ int liveCleanSelfTest(const fs::path& directory) {
     for(unsigned at=0;at<2*rate;at+=static_cast<unsigned>(block.size())){
         fill(at,true);
         if(!raw.append(block.data(),sizeof block))return 53;
-        live.put(block.data(),static_cast<unsigned>(block.size()),options);
+        live.put(block.data(),static_cast<unsigned>(block.size()),at<rate?ntk::CleanupOptions{false,false,false}:options);
         if(live.failed())return 54;
         if(at==rate){
             const auto& partial=live.disk();
