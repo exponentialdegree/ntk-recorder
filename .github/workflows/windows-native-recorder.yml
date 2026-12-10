@@ -39,3 +39,8 @@ jobs:
             native-windows/build/NTK Recorder Native.exe
             native-windows/build/NTK Recorder Native.exe.sha256
           if-no-files-found: error
+      - name: Check Windows MP3 engine (not enabled in app)
+        if: hashFiles('native-windows/smoke-mp3.ps1') != ''
+        continue-on-error: true
+        shell: pwsh
+        run: ./native-windows/smoke-mp3.ps1
