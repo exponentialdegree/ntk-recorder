@@ -22,10 +22,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not extract LAME source.' }
 Copy-Item -LiteralPath (Join-Path $source 'configMS.h') -Destination (Join-Path $objects 'config.h') -Force
 $include = Join-Path $source 'include'
 $libsrc = Join-Path $source 'libmp3lame'
-$unitNames = @('VbrTag','bitstream','encoder','fft','gain_analysis','id3tag','lame','newmdct','presets','psymodel','quantize','quantize_pvt','reservoir','set_get','tables','takehiro','util','vbrquantize','version','mpglib_interface')
+$unitNames = @('VbrTag','bitstream','encoder','fft','gain_analysis','id3tag','lame','newmdct','presets','psymodel','quantize','quantize_pvt','reservoir','set_get','tables','takehiro','util','vbrquantize','version','mpglib_interface','vector/xmm_quantize_sub')
 $compiled = @()
 foreach ($name in $unitNames) {
-  $obj = Join-Path $objects "$name.obj"
+  $obj = Join-Path $objects "$(Split-Path -Leaf $name).obj"
   & cl.exe /nologo /c /O2 /MT /TC /DHAVE_CONFIG_H /D_CRT_SECURE_NO_WARNINGS /DWIN32 '/DFLOAT8=float' /DREAL_IS_FLOAT=1 "/I$objects" "/I$include" "/I$libsrc" "/Fo$obj" (Join-Path $libsrc "$name.c")
   if ($LASTEXITCODE -ne 0) { throw "Could not compile LAME $name." }
   $compiled += $obj
