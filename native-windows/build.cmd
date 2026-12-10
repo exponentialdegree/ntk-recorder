@@ -31,7 +31,20 @@ if not "%NTK_LAME_ENABLED%"=="0" (
 )
 cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /Fo"build\mp3_export_test.obj" /Fe"build\mp3_export_test.exe" %MP3_FLAGS% mp3_export_test.cpp ole32.lib %MP3_LIB% || exit /b 1
 if "%GITHUB_ACTIONS%"=="true" if defined MP3_LIB powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0smoke-mp3.ps1" || exit /b 1
+set "FORMAT_FLAGS="
+set "FORMAT_LIBS="
+if defined MP3_LIB (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0build-vorbis.ps1" || exit /b 1
+  set "FORMAT_FLAGS=/DNTK_OGG_USE_VORBIS /Ibuild\vorbis-static\include"
+  set "FORMAT_LIBS=build\vorbis-static\lib\vorbisenc.lib build\vorbis-static\lib\vorbis.lib build\vorbis-static\lib\ogg.lib"
+)
+if defined FORMAT_LIBS (
+  cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /Fo"build\aac_export_test.obj" /Fe"build\aac_export_test.exe" aac_export_test.cpp || exit /b 1
+  cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /Fo"build\ogg_export_test.obj" /Fe"build\ogg_export_test.exe" %FORMAT_FLAGS% ogg_export_test.cpp ole32.lib %FORMAT_LIBS% || exit /b 1
+)
+if "%GITHUB_ACTIONS%"=="true" if defined FORMAT_LIBS powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0smoke-formats.ps1" || exit /b 1
 rc /nologo /fo "build\app.res" app.rc || exit /b 1
-cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /DUNICODE /D_UNICODE /Fo"build\recorder.obj" /Fe"build\NTK Recorder Native.exe" %MP3_FLAGS% recorder.cpp build\app.res %MP3_LIB% /link /MACHINE:X64 /SUBSYSTEM:WINDOWS /MANIFEST:NO || exit /b 1
+cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /DUNICODE /D_UNICODE /Fo"build\recorder.obj" /Fe"build\NTK Recorder Native.exe" %MP3_FLAGS% %FORMAT_FLAGS% recorder.cpp build\app.res %MP3_LIB% %FORMAT_LIBS% /link /MACHINE:X64 /SUBSYSTEM:WINDOWS /MANIFEST:NO || exit /b 1
+if "%GITHUB_ACTIONS%"=="true" if defined FORMAT_LIBS powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0smoke-formats.ps1" -App || exit /b 1
 dumpbin /nologo /dependents "build\NTK Recorder Native.exe" > build\native-dependencies.txt || exit /b 1
 popd

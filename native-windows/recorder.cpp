@@ -31,6 +31,8 @@
 #include "live_copy.hpp"
 #ifdef NTK_MP3_USE_LAME
 #include "mp3_export.hpp"
+#include "aac_export.hpp"
+#include "ogg_export.hpp"
 #endif
 
 #pragma comment(lib,"winmm.lib")
@@ -277,15 +279,32 @@ class Recorder {
     unsigned themeTick_ = 0;
     std::future<bool> cleanFuture_;
 #ifdef NTK_MP3_USE_LAME
-    std::future<ntk::Mp3ExportResult> mp3Future_;
+    enum class AudioFormat : unsigned { Wav, Mp3, Aac, Ogg };
+    inline static constexpr const wchar_t* formatLabels_[]{L"WAV only",L"MP3 + WAV",L"AAC (.m4a) + WAV",L"Ogg Vorbis + WAV"};
+    inline static constexpr const wchar_t* qualityLabels_[]{L"Compact",L"Standard",L"High"};
+    std::future<ntk::Mp3ExportResult> audioFuture_;
     HWND formatButton_=nullptr,rateButton_=nullptr;
-    unsigned mp3Bitrate_=ntk::kDefaultMp3Kbps;
-    bool mp3_=true;
+    unsigned mp3Bitrate_=ntk::kDefaultMp3Kbps, aacBitrate_=ntk::kDefaultAacKbps;
+    ntk::OggQuality oggQuality_=ntk::kDefaultOggQuality;
+    AudioFormat outputFormat_=AudioFormat::Mp3;
+    void showFormatChoices() {
+        SetWindowTextW(formatButton_,(std::wstring(L"Save: ")+formatLabels_[static_cast<unsigned>(outputFormat_)]).c_str());
+        std::wstring quality;
+        switch(outputFormat_) {
+            case AudioFormat::Wav: quality=L"WAV uses sample rate";break;
+            case AudioFormat::Mp3: quality=L"MP3: "+std::to_wstring(mp3Bitrate_)+L" kbps";break;
+            case AudioFormat::Aac: quality=L"AAC: "+std::to_wstring(aacBitrate_)+L" kbps";break;
+            case AudioFormat::Ogg: quality=std::wstring(L"Ogg: ")+qualityLabels_[static_cast<unsigned>(oggQuality_)];break;
+        }
+        SetWindowTextW(rateButton_,quality.c_str());
+        InvalidateRect(formatButton_,nullptr,TRUE);
+        InvalidateRect(rateButton_,nullptr,TRUE);
+    }
 #endif
     bool exportsPending() const {
         return cleanFuture_.valid()
 #ifdef NTK_MP3_USE_LAME
-            ||mp3Future_.valid()
+            ||audioFuture_.valid()
 #endif
             ;
     }
@@ -365,7 +384,7 @@ class Recorder {
         EnableWindow(name_, idle);
         EnableWindow(input_, idle);
 #ifdef NTK_MP3_USE_LAME
-        EnableWindow(formatButton_,idle);EnableWindow(rateButton_,idle&&mp3_);
+        EnableWindow(formatButton_,idle);EnableWindow(rateButton_,idle&&outputFormat_!=AudioFormat::Wav);
 #endif
         for(auto h:{pauseDisconnectButton_,pauseSilenceButton_,silenceWaitButton_})EnableWindow(h,idle);
         EnableWindow(pause_, state_ == State::Running || state_ == State::Paused);
@@ -428,16 +447,21 @@ class Recorder {
         );
         state_ = State::Idle;
 #ifdef NTK_MP3_USE_LAME
-        if(safe&&!writeFailed_&&take_.size()&&mp3_) {
+        if(safe&&!writeFailed_&&take_.size()&&outputFormat_!=AudioFormat::Wav) {
             const auto raw=take_.name();
-            auto dest=raw;dest.replace_extension(L".mp3");
+            const auto format=outputFormat_;
+            auto dest=raw;dest.replace_extension(format==AudioFormat::Mp3?L".mp3":format==AudioFormat::Aac?L".m4a":L".ogg");
             try {
-                mp3Future_=std::async(std::launch::async,[raw,dest,kbps=mp3Bitrate_]{
-                    try{return ntk::exportMp3(raw.wstring(),dest.wstring(),kbps);}
-                    catch(...){return ntk::Mp3ExportResult{false,L"MP3 export failed. The original WAV was kept."};}
+                audioFuture_=std::async(std::launch::async,[raw,dest,format,mp3=mp3Bitrate_,aac=aacBitrate_,ogg=oggQuality_]{
+                    try {
+                        if(format==AudioFormat::Mp3)return ntk::exportMp3(raw.wstring(),dest.wstring(),mp3);
+                        if(format==AudioFormat::Ogg)return ntk::exportOgg(raw.wstring(),dest.wstring(),ogg);
+                        const auto r=ntk::exportAac(raw.wstring(),dest.wstring(),aac);
+                        return ntk::Mp3ExportResult{r.ok,r.error};
+                    } catch(...){return ntk::Mp3ExportResult{false,L"Export failed. The original WAV was kept."};}
                 });
-                status(L"Original WAV saved. Preparing a separate MP3.");
-            } catch(...) {status(L"Original WAV saved. Could not start MP3 export.");}
+                status(L"Original WAV saved. Preparing a separate audio export.");
+            } catch(...) {status(L"Original WAV saved. Could not start audio export.");}
         }
 #endif
         if (safe && !writeFailed_ && take_.size() && saveCleaned_) {
@@ -812,28 +836,33 @@ public:
             SetWindowTextW(cleanedButton_,saveCleaned_?L"Save cleaned copy: On":L"Save cleaned copy: Off");
             InvalidateRect(cleanedButton_,nullptr,TRUE); break;
 #ifdef NTK_MP3_USE_LAME
-        case OutputFormat:
-            if(state_!=State::Idle||exportsPending())break;
-            mp3_=!mp3_;
-            SetWindowTextW(formatButton_,mp3_?L"Save: MP3 + WAV":L"Save: WAV only");
-            updateState();break;
-        case Mp3Rate:
-            if(state_!=State::Idle||exportsPending()||!mp3_)break;
+        case OutputFormat: case Mp3Rate: {
+            const bool choosingFormat=id==OutputFormat;
+            if(state_!=State::Idle||exportsPending()||(!choosingFormat&&outputFormat_==AudioFormat::Wav))break;
             if(const auto menu=CreatePopupMenu()) {
-                for(unsigned i=0;i<ntk::kMp3Bitrates.size();++i) {
-                    const auto bitrate=ntk::kMp3Bitrates[i];
-                    const auto label=std::to_wstring(bitrate)+L" kbps";
-                    AppendMenuW(menu,MF_STRING|(mp3Bitrate_==bitrate?MF_CHECKED:0),i+1,label.c_str());
-                }
-                RECT r{};GetWindowRect(rateButton_,&r);
-                const auto selected=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,r.left,r.bottom,0,window_,nullptr);
+                const HWND anchor=choosingFormat?formatButton_:rateButton_;
+                const auto add=[&](unsigned i,bool checked,const wchar_t* label){AppendMenuW(menu,MF_STRING|(checked?MF_CHECKED:0),i+1,label);};
+                const auto rates=[&](const auto& values,unsigned current){
+                    for(unsigned i=0;i<values.size();++i)add(i,values[i]==current,(std::to_wstring(values[i])+L" kbps").c_str());
+                };
+                if(choosingFormat) {
+                    for(unsigned i=0;i<4;++i)add(i,static_cast<unsigned>(outputFormat_)==i,formatLabels_[i]);
+                } else if(outputFormat_==AudioFormat::Mp3) rates(ntk::kMp3Bitrates,mp3Bitrate_);
+                else if(outputFormat_==AudioFormat::Aac) rates(ntk::kAacBitrates,aacBitrate_);
+                else for(unsigned i=0;i<3;++i)add(i,static_cast<unsigned>(oggQuality_)==i,qualityLabels_[i]);
+                RECT r{};GetWindowRect(anchor,&r);
+                const auto selected=static_cast<unsigned>(TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,r.left,r.bottom,0,window_,nullptr));
                 DestroyMenu(menu);
-                if(selected&&selected<=ntk::kMp3Bitrates.size()) {
-                    mp3Bitrate_=ntk::kMp3Bitrates[selected-1];
-                    SetWindowTextW(rateButton_,(L"MP3: "+std::to_wstring(mp3Bitrate_)+L" kbps").c_str());
-                }
+                if(!selected)break;
+                if(choosingFormat&&selected<=4) outputFormat_=static_cast<AudioFormat>(selected-1);
+                else if(!choosingFormat&&outputFormat_==AudioFormat::Mp3&&selected<=ntk::kMp3Bitrates.size())mp3Bitrate_=ntk::kMp3Bitrates[selected-1];
+                else if(!choosingFormat&&outputFormat_==AudioFormat::Aac&&selected<=ntk::kAacBitrates.size())aacBitrate_=ntk::kAacBitrates[selected-1];
+                else if(!choosingFormat&&outputFormat_==AudioFormat::Ogg&&selected<=3)oggQuality_=static_cast<ntk::OggQuality>(selected-1);
+                showFormatChoices();
+                updateState();
             }
             break;
+        }
 #endif
         case SaveLiveCopy: saveSnapshot();break;
         case MeterStyle: case MeterPalette: {
@@ -959,9 +988,9 @@ public:
                 if(closeAfterStop_&&!exportsPending()){DestroyWindow(window_);return 0;}
             }
 #ifdef NTK_MP3_USE_LAME
-            if(mp3Future_.valid()&&mp3Future_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
-                const auto result=mp3Future_.get();
-                status(result.ok?L"MP3 saved alongside the original WAV.":result.error);
+            if(audioFuture_.valid()&&audioFuture_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
+                const auto result=audioFuture_.get();
+                status(result.ok?L"Audio export saved alongside the original WAV.":result.error);
                 updateState();
                 if(closeAfterStop_&&!exportsPending()){DestroyWindow(window_);return 0;}
             }
@@ -1032,6 +1061,19 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show) {
             try {return snapshotSelfTest(folder);}catch(...){return 36;}
         }
 #ifdef NTK_MP3_USE_LAME
+        if (argc == 3 && std::wstring_view(argv[1]) == L"--self-test-formats") {
+            const fs::path folder(argv[2]);LocalFree(argv);
+            try {
+                if(selfTest(folder)!=0)return 46;
+                for(const auto& entry:fs::directory_iterator(folder)) if(entry.path().extension()==L".wav") {
+                    const auto in=entry.path().wstring();
+                    if(!ntk::exportAac(in,(folder/L"Recorder-128.m4a").wstring()).ok)return 47;
+                    if(!ntk::exportOgg(in,(folder/L"Recorder-Standard.ogg").wstring()).ok)return 48;
+                    return 0;
+                }
+                return 49;
+            }catch(...){return 50;}
+        }
         if (argc == 3 && std::wstring_view(argv[1]) == L"--self-test-mp3") {
             const fs::path folder(argv[2]);LocalFree(argv);
             try {
