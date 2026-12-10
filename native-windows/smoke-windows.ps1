@@ -96,6 +96,26 @@ public static class RecorderStudioCheck {
     var p=new Pt {Y=meterTop}; Box t;
     return ClientToScreen(window,ref p)&&GetWindowRect(timer,out t)&&p.Y-t.B>=8;
   }
+  [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr h);
+  [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr h,IntPtr dc);
+  [DllImport("gdi32.dll")] private static extern IntPtr SelectObject(IntPtr dc,IntPtr obj);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int DrawText(IntPtr dc,string text,int count,ref Box b,uint format);
+  public static bool TextFits(IntPtr h,string label,bool singleLine) {
+    Box r;
+    UIntPtr font;
+    if(!GetWindowRect(h,out r) ||
+       SendMessageTimeoutW(h,0x0031,UIntPtr.Zero,IntPtr.Zero,2,1500,out font)==IntPtr.Zero ||
+       font==UIntPtr.Zero) return false;
+    var dc=GetDC(h);
+    if(dc==IntPtr.Zero) return false;
+    var old=SelectObject(dc,new IntPtr(unchecked((long)font.ToUInt64())));
+    try {
+      int w=r.R-r.L, height=r.B-r.T;
+      var measured=new Box { R=w };
+      var flags=0x0400u|0x0800u|(singleLine?0x0020u:0x0010u); // CALCRECT, NOPREFIX, SINGLELINE or WORDBREAK.
+      return DrawText(dc,label,-1,ref measured,flags)>0 && measured.R<=w && measured.B<=height;
+    } finally { SelectObject(dc,old); ReleaseDC(h,dc); }
+  }
   public static bool Click(IntPtr h) {
     if(h==IntPtr.Zero) return false;
     UIntPtr result;
@@ -146,14 +166,28 @@ public static class RecorderStudioCheck {
   Invoke-RecorderControl 'Settings'
   $null = Find-RecorderControl 'Meter: Studio Bar'
   $null = Find-RecorderControl 'Palette: Gold'
+  $null = Find-RecorderControl 'Stop and save'
   Invoke-RecorderControl 'Mini mode'
   $null = Find-RecorderControl 'Standby'
   $timer = Find-RecorderControl '00:00:00'
   if (-not [RecorderStudioCheck]::TimerAboveMeter($window,$timer,116)) { throw 'Mini timer overlaps the live meter.' }
   if (-not [RecorderStudioCheck]::Portrait($window)) { throw 'Mini is not portrait.' }
   if (-not [RecorderStudioCheck]::Above($timer,(Find-RecorderControl 'Record'))) { throw 'Mini timer overlaps controls.' }
+  $stop = Find-RecorderControl 'Stop'
+  if (-not [RecorderStudioCheck]::TextFits($stop,'Stop',$true)) { throw 'Mini Stop caption does not fit.' }
   $null = Find-RecorderControl 'Save live copy'
+  # Produces a long status without depending on a physical mic or encoding job.
+  Invoke-RecorderControl 'Live cleanup: Off'
+  Invoke-RecorderControl 'Live cleanup: On'
+  $compact = 'Cleanup off. Earlier audio unchanged.'
+  $shortStatus = Find-RecorderControl $compact
+  $expand = Find-RecorderControl 'Expand'
+  if (-not [RecorderStudioCheck]::TextFits($shortStatus,$compact,$false) -or
+      -not [RecorderStudioCheck]::Above($stop,$shortStatus) -or
+      -not [RecorderStudioCheck]::Above($shortStatus,$expand)) { throw 'Mini status is clipped or overlaps the controls.' }
   Invoke-RecorderControl 'Expand'
+  $null = Find-RecorderControl 'Live cleanup off. Audio passes through from here; earlier audio is unchanged.'
+  $null = Find-RecorderControl 'Stop and save'
   $null = Find-RecorderControl 'Record'
   Write-Host 'Verified native System, Light, Dark controls, live-monitor preset toggle and compact/full switching.'
   if (-not $gui.CloseMainWindow() -or -not $gui.WaitForExit(10000)) { throw 'The native window did not close cleanly.' }
