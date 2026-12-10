@@ -75,6 +75,10 @@ public static class RecorderStudioCheck {
   Invoke-RecorderControl 'Voice First: On'
   Invoke-RecorderControl 'Voice First: Off'
   Invoke-RecorderControl 'Settings'
+  Invoke-RecorderControl 'Hum filter: On'
+  Invoke-RecorderControl 'Hum filter: Off'
+  Invoke-RecorderControl 'Auto level: On'
+  Invoke-RecorderControl 'Auto level: Off'
   # Default on a clean runner is System. A local run may have a remembered choice.
   $themeOrder = @('Theme: System', 'Theme: Light', 'Theme: Dark')
   $initial = $themeOrder | Where-Object { [RecorderStudioCheck]::Child($window, $_) -ne [IntPtr]::Zero }

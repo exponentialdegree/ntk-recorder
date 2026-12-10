@@ -19,6 +19,7 @@
 #include "wav_core.hpp"
 #include "voice_first.hpp"
 #include "studio_theme.hpp"
+#include "speech_cleanup.hpp"
 
 #pragma comment(lib,"winmm.lib")
 #pragma comment(lib,"comctl32.lib")
@@ -32,7 +33,7 @@
 namespace fs = std::filesystem;
 using byte = uint8_t;
 constexpr wchar_t ClassName[] = L"NTKRecorderNativeWin32";
-enum IDs { Record = 101, Pause, Stop, Settings, Mini, OpenFolder, Listen, MonitorLevel, RecordingLevel, VoicePreset, ThemeSelector, RecordPage };
+enum IDs { Record = 101, Pause, Stop, Settings, Mini, OpenFolder, Listen, MonitorLevel, RecordingLevel, VoicePreset, ThemeSelector, RecordPage, HumFilter, AutoLevel };
 
 std::wstring displayTime(uint64_t frames, unsigned rate) {
     const auto seconds = (frames / std::max(1u, rate));
@@ -145,6 +146,7 @@ class MonitorOutput {
     std::array<Block, ntk::MonitorBufferCount> pool_{};
     HWAVEOUT output_ = nullptr;
     ntk::VoiceFirst voice_;
+    ntk::SpeechCleanup cleanup_;
 public:
     MonitorOutput() = default;
     MonitorOutput(const MonitorOutput&) = delete;
@@ -164,6 +166,7 @@ public:
         close();
         if (output_) return false;
         voice_.reset(rate, false);
+        cleanup_.reset(rate, false, false);
         WAVEFORMATEX format{};
         format.wFormatTag=WAVE_FORMAT_PCM; format.nChannels=1; format.nSamplesPerSec=rate;
         format.nAvgBytesPerSec=rate*2u; format.nBlockAlign=2; format.wBitsPerSample=16;
@@ -181,13 +184,14 @@ public:
         }
         return true;
     }
-    bool offer(const int16_t* source, unsigned count, unsigned gain, bool voiceFirst) {
+    bool offer(const int16_t* source, unsigned count, unsigned gain, bool voiceFirst, bool humFilter, bool autoLevel) {
         if (!output_) return false;
         if (!count || !gain) return true;
         for (auto& block : pool_) {
             if (!block.prepared || (block.header.dwFlags & WHDR_INQUEUE)) continue;
             const unsigned n = std::min(count,ntk::ChunkSamples);
             std::copy_n(source,n,block.pcm.begin());
+            cleanup_.process(block.pcm.data(),n,humFilter,autoLevel);
             voice_.process(block.pcm.data(),n,voiceFirst);
             for (unsigned i=0; i<n; ++i) block.pcm[i]=ntk::monitorSample(block.pcm[i],gain);
             block.header.dwBufferLength=n*sizeof(int16_t);
@@ -212,11 +216,11 @@ class Recorder {
          inputLabel_ = nullptr, input_ = nullptr, listen_ = nullptr, gainLabel_ = nullptr, gain_ = nullptr, warning_ = nullptr,
          recordingLabel_ = nullptr, recordingGainWidget_ = nullptr, clippingLabel_ = nullptr,
          voiceButton_ = nullptr, themeButton_ = nullptr, recordPage_ = nullptr, visualLabel_ = nullptr,
-         formatLabel_ = nullptr;
+         formatLabel_ = nullptr, humButton_ = nullptr, levelButton_ = nullptr;
     ntk::Theme theme_ = ntk::Theme::System;
     ntk::Palette colors_{};
     HBRUSH panelBrush_ = nullptr, inputBrush_ = nullptr;
-    bool dark_ = false, contrast_ = false, paletteReady_ = false, voiceFirst_ = true;
+    bool dark_ = false, contrast_ = false, paletteReady_ = false, voiceFirst_ = true, humFilter_ = true, autoLevel_ = true;
     RECT tray_{}, graph_{}, footer_{}, sidebar_{};
     std::array<int, 44> history_{};
     unsigned themeTick_ = 0;
@@ -277,7 +281,7 @@ class Recorder {
         const bool disabled=(d.itemState&ODS_DISABLED)!=0;
         const bool isRecord=id==Record && !disabled;
         const bool active=!disabled && ((id==VoicePreset && voiceFirst_) || (id==Listen && listenRequested_) ||
-            (id==Settings && settingsOpen_) || (id==RecordPage && !settingsOpen_));
+            (id==Settings && settingsOpen_) || (id==RecordPage && !settingsOpen_) || (id==HumFilter && humFilter_) || (id==AutoLevel && autoLevel_));
         auto bg=isRecord ? colors_.coral : active ? colors_.mint : colors_.inset;
         if (d.itemState&ODS_SELECTED) bg=colors_.line;
         auto fg=(d.itemState&ODS_SELECTED) ? colors_.ink : isRecord ? colors_.coralInk : active ? colors_.mintInk : disabled ? colors_.muted : colors_.ink;
@@ -385,7 +389,7 @@ class Recorder {
                     peak_ = std::max(peak_, std::abs(static_cast<int>(iter->samples[i])));
                 SetWindowTextW(elapsed_, displayTime(take_.size() / 2u, rate_).c_str());
                 if (state_ == State::Running && listenRequested_
-                    && !monitor_.offer(iter->samples.data(),length/2u,monitorGain_,voiceFirst_)) monitorUnavailable();
+                    && !monitor_.offer(iter->samples.data(),length/2u,monitorGain_,voiceFirst_,humFilter_,autoLevel_)) monitorUnavailable();
             }
         }
         if (state_ == State::Running || state_ == State::Paused) {
@@ -485,6 +489,8 @@ public:
         recordPage_ = widget(L"BUTTON", L"01   Record", WS_TABSTOP | BS_OWNERDRAW, RecordPage);
         themeButton_ = widget(L"BUTTON", L"Theme: System", WS_TABSTOP | BS_OWNERDRAW, ThemeSelector);
         voiceButton_ = widget(L"BUTTON", L"Voice First: On", WS_TABSTOP | BS_OWNERDRAW, VoicePreset);
+        humButton_ = widget(L"BUTTON", L"Hum filter: On", WS_TABSTOP | BS_OWNERDRAW, HumFilter);
+        levelButton_ = widget(L"BUTTON", L"Auto level: On", WS_TABSTOP | BS_OWNERDRAW, AutoLevel);
         visualLabel_ = widget(L"STATIC", L"INPUT LEVEL HISTORY", SS_LEFT);
         formatLabel_ = widget(L"STATIC", L"WAV   /   ORIGINAL", SS_RIGHT);
         label_ = widget(L"STATIC", L"Take name", 0);
@@ -501,7 +507,7 @@ public:
         }
         SendMessageW(input_,CB_SETCURSEL,0,0);
         listen_ = widget(L"BUTTON", L"Headphones: Off", WS_TABSTOP | BS_OWNERDRAW, Listen);
-        warning_ = widget(L"STATIC", L"Use headphones. Voice First changes listening only.", SS_LEFT);
+        warning_ = widget(L"STATIC", L"Headphone cleanup only. Your WAV is unchanged.", SS_LEFT);
         gainLabel_ = widget(L"STATIC", L"Headphone volume 35%", SS_LEFT);
         gain_ = widget(TRACKBAR_CLASSW,L"",WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,MonitorLevel);
         SendMessageW(gain_,TBM_SETRANGE,TRUE,MAKELPARAM(0,100));
@@ -536,7 +542,7 @@ public:
         footer_=mini_?RECT{}:RECT{left,529,w-19,showSettings?706:640};
         for (auto h:{brand_,title_,subtitle_,folderLabel_,folderButton_,settings_,visualLabel_,formatLabel_}) show(h,!mini_);
         show(recordPage_,wide);
-        for(auto h:{label_,name_,inputLabel_,input_,themeButton_}) show(h,showSettings);
+        for(auto h:{label_,name_,inputLabel_,input_,themeButton_,humButton_,levelButton_}) show(h,showSettings);
         show(meter_,mini_); show(warning_,!mini_);
         move(brand_,24,20,w-190,27); move(miniButton_,mini_?right-101:w-135,mini_?82:14,101,38);
         move(settings_,wide?12:w-248,wide?130:14,101,38);move(recordPage_,12,80,140,38);
@@ -559,9 +565,11 @@ public:
         if(!mini_) {
             move(folderLabel_,pad,600,full-181,31); move(folderButton_,right-179,590,179,38);
             if(showSettings) {
-                move(label_,pad,642,83,22);move(name_,pad+88,636,full/2-98,30);
-                move(inputLabel_,pad,674,83,23);move(input_,pad+88,669,full/2-98,168);
-                move(themeButton_,right-177,647,177,37);
+                move(label_,pad,642,83,22);move(name_,pad+88,636,std::max(84,full-396),30);
+                move(inputLabel_,pad,674,83,23);move(input_,pad+88,669,std::max(84,full-396),168);
+                move(themeButton_,right-144,635,144,30);
+                move(humButton_,right-293,670,142,30);
+                move(levelButton_,right-144,670,144,30);
             }
         }
         InvalidateRect(window_,nullptr,TRUE);
@@ -577,6 +585,12 @@ public:
             SetWindowTextW(voiceButton_,voiceFirst_ ? L"Voice First: On" : L"Voice First: Off");
             InvalidateRect(voiceButton_,nullptr,TRUE);
             break;
+        case HumFilter:
+            humFilter_=!humFilter_; SetWindowTextW(humButton_,humFilter_?L"Hum filter: On":L"Hum filter: Off");
+            InvalidateRect(humButton_,nullptr,TRUE); break;
+        case AutoLevel:
+            autoLevel_=!autoLevel_; SetWindowTextW(levelButton_,autoLevel_?L"Auto level: On":L"Auto level: Off");
+            InvalidateRect(levelButton_,nullptr,TRUE); break;
         case ThemeSelector:
             theme_=static_cast<ntk::Theme>((static_cast<DWORD>(theme_)+1)%3);
             ntk::saveTheme(theme_); refreshTheme(true); break;

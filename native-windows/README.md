@@ -64,3 +64,11 @@ until requested. It applies a rumble filter, gentle speech presence and peak
 control to the listening copy, never the saved PCM. The Recording level slider
 still sets the saved WAV gain. Voice First is not source or speaker separation.
 The studio refresh continues to record WAV; format options are forthcoming.
+
+Settings also includes monitoring-only **Hum filter** and **Auto level**.
+Hum targets steady tones around 50, 100 and 150 Hz, not every generator,
+room noise or drum hit. Auto level is bounded and avoids sustained gain on
+very low signal levels. It reacts to the mixed input, not an isolated speaker.
+Both controls start on for the headphone copy; headphones remain off until
+requested. You can turn each control off during recording. The saved WAV
+continues to use the Recording level slider and excludes these filters.
