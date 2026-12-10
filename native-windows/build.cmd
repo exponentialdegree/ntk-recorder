@@ -16,6 +16,8 @@ if /I not "%VSCMD_ARG_TGT_ARCH%"=="x64" (
 if not exist build mkdir build || exit /b 1
 cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /Fo"build\core_test.obj" /Fe"build\core_test.exe" core_test.cpp || exit /b 1
 build\core_test.exe || exit /b 1
+cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /Fo"build\voice_first_test.obj" /Fe"build\voice_first_test.exe" voice_first_test.cpp || exit /b 1
+build\voice_first_test.exe || exit /b 1
 rc /nologo /fo "build\app.res" app.rc || exit /b 1
 cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /DUNICODE /D_UNICODE /Fo"build\recorder.obj" /Fe"build\NTK Recorder Native.exe" recorder.cpp build\app.res /link /MACHINE:X64 /SUBSYSTEM:WINDOWS /MANIFEST:NO || exit /b 1
 dumpbin /nologo /dependents "build\NTK Recorder Native.exe" > build\native-dependencies.txt || exit /b 1

@@ -30,6 +30,68 @@ try {
     Start-Sleep -Milliseconds 200
   }
   if (-not $visible) { throw 'The native window did not open.' }
+  Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class RecorderStudioCheck {
+  private delegate bool Visit(IntPtr child, IntPtr extra);
+  [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr root, Visit fn, IntPtr extra);
+  [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW", CharSet=CharSet.Unicode)] private static extern IntPtr ReadLabel(IntPtr h, uint msg, UIntPtr w, StringBuilder l, uint flags, uint timeout, out UIntPtr result);
+  [DllImport("user32.dll")] private static extern int GetDlgCtrlID(IntPtr h);
+  [DllImport("user32.dll")] private static extern IntPtr GetParent(IntPtr h);
+  [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeoutW(IntPtr h, uint msg, UIntPtr w, IntPtr l, uint flags, uint timeout, out UIntPtr result);
+  public static IntPtr Child(IntPtr root, string label) {
+    IntPtr found=IntPtr.Zero;
+    EnumChildWindows(root, (c,e) => {
+      if (!IsWindowVisible(c)) return true;
+      var s=new StringBuilder(200);
+      UIntPtr result;
+      ReadLabel(c,0x000D,new UIntPtr((uint)s.Capacity),s,2,1500,out result);
+      if (s.ToString()==label) { found=c; return false; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+  public static bool Click(IntPtr h) {
+    if(h==IntPtr.Zero) return false;
+    UIntPtr result;
+    return SendMessageTimeoutW(GetParent(h),0x0111,new UIntPtr((uint)GetDlgCtrlID(h)),h,2,3500,out result)!=IntPtr.Zero;
+  }
+}
+'@
+  $window = $gui.MainWindowHandle
+  function Find-RecorderControl([string] $label) {
+    $control = [RecorderStudioCheck]::Child($window, $label)
+    if ($control -eq [IntPtr]::Zero) { throw "Recorder control is missing: $label" }
+    return $control
+  }
+  function Invoke-RecorderControl([string] $label) {
+    if (-not [RecorderStudioCheck]::Click((Find-RecorderControl $label))) {
+      throw "Recorder control did not respond: $label"
+    }
+  }
+  Invoke-RecorderControl 'Voice First: On'
+  Invoke-RecorderControl 'Voice First: Off'
+  Invoke-RecorderControl 'Settings'
+  # Default on a clean runner is System. A local run may have a remembered choice.
+  $themeOrder = @('Theme: System', 'Theme: Light', 'Theme: Dark')
+  $initial = $themeOrder | Where-Object { [RecorderStudioCheck]::Child($window, $_) -ne [IntPtr]::Zero }
+  if (@($initial).Count -ne 1) { throw 'Expected a visible native theme selector.' }
+  $index = [Array]::IndexOf($themeOrder, [string]$initial)
+  for ($i=0; $i -lt 3; $i++) {
+    Invoke-RecorderControl $themeOrder[$index]
+    $index = ($index + 1) % $themeOrder.Count
+    $null = Find-RecorderControl $themeOrder[$index]
+  }
+  Invoke-RecorderControl 'Settings'
+  Invoke-RecorderControl 'Mini mode'
+  $null = Find-RecorderControl 'Headphones: Off'
+  $null = Find-RecorderControl 'Voice First: On'
+  Invoke-RecorderControl 'Expand'
+  $null = Find-RecorderControl 'Record'
+  Write-Host 'Verified native System, Light, Dark controls, live-monitor preset toggle and compact/full switching.'
   if (-not $gui.CloseMainWindow() -or -not $gui.WaitForExit(10000)) { throw 'The native window did not close cleanly.' }
 } finally {
   if (-not $gui.HasExited) { $gui.Kill() }

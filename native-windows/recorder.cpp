@@ -17,6 +17,8 @@
 #include <string_view>
 #include <utility>
 #include "wav_core.hpp"
+#include "voice_first.hpp"
+#include "studio_theme.hpp"
 
 #pragma comment(lib,"winmm.lib")
 #pragma comment(lib,"comctl32.lib")
@@ -25,11 +27,12 @@
 #pragma comment(lib,"uuid.lib")
 #pragma comment(lib,"user32.lib")
 #pragma comment(lib,"gdi32.lib")
+#pragma comment(lib,"advapi32.lib")
 
 namespace fs = std::filesystem;
 using byte = uint8_t;
 constexpr wchar_t ClassName[] = L"NTKRecorderNativeWin32";
-enum IDs { Record = 101, Pause, Stop, Settings, Mini, OpenFolder, Listen, MonitorLevel, RecordingLevel };
+enum IDs { Record = 101, Pause, Stop, Settings, Mini, OpenFolder, Listen, MonitorLevel, RecordingLevel, VoicePreset, ThemeSelector, RecordPage };
 
 std::wstring displayTime(uint64_t frames, unsigned rate) {
     const auto seconds = (frames / std::max(1u, rate));
@@ -141,6 +144,7 @@ class MonitorOutput {
     };
     std::array<Block, ntk::MonitorBufferCount> pool_{};
     HWAVEOUT output_ = nullptr;
+    ntk::VoiceFirst voice_;
 public:
     MonitorOutput() = default;
     MonitorOutput(const MonitorOutput&) = delete;
@@ -159,6 +163,7 @@ public:
     bool open(unsigned rate) {
         close();
         if (output_) return false;
+        voice_.reset(rate, false);
         WAVEFORMATEX format{};
         format.wFormatTag=WAVE_FORMAT_PCM; format.nChannels=1; format.nSamplesPerSec=rate;
         format.nAvgBytesPerSec=rate*2u; format.nBlockAlign=2; format.wBitsPerSample=16;
@@ -176,13 +181,15 @@ public:
         }
         return true;
     }
-    bool offer(const int16_t* source, unsigned count, unsigned gain) {
+    bool offer(const int16_t* source, unsigned count, unsigned gain, bool voiceFirst) {
         if (!output_) return false;
         if (!count || !gain) return true;
         for (auto& block : pool_) {
             if (!block.prepared || (block.header.dwFlags & WHDR_INQUEUE)) continue;
             const unsigned n = std::min(count,ntk::ChunkSamples);
-            for (unsigned i=0; i<n; ++i) block.pcm[i]=ntk::monitorSample(source[i],gain);
+            std::copy_n(source,n,block.pcm.begin());
+            voice_.process(block.pcm.data(),n,voiceFirst);
+            for (unsigned i=0; i<n; ++i) block.pcm[i]=ntk::monitorSample(block.pcm[i],gain);
             block.header.dwBufferLength=n*sizeof(int16_t);
             return waveOutWrite(output_,&block.header,sizeof(WAVEHDR))==MMSYSERR_NOERROR;
         }
@@ -203,7 +210,16 @@ class Recorder {
          stateLabel_ = nullptr, status_ = nullptr, folderLabel_ = nullptr, record_ = nullptr, pause_ = nullptr, stop_ = nullptr,
          settings_ = nullptr, miniButton_ = nullptr, folderButton_ = nullptr, label_ = nullptr, name_ = nullptr,
          inputLabel_ = nullptr, input_ = nullptr, listen_ = nullptr, gainLabel_ = nullptr, gain_ = nullptr, warning_ = nullptr,
-         recordingLabel_ = nullptr, recordingGainWidget_ = nullptr, clippingLabel_ = nullptr;
+         recordingLabel_ = nullptr, recordingGainWidget_ = nullptr, clippingLabel_ = nullptr,
+         voiceButton_ = nullptr, themeButton_ = nullptr, recordPage_ = nullptr, visualLabel_ = nullptr,
+         formatLabel_ = nullptr;
+    ntk::Theme theme_ = ntk::Theme::System;
+    ntk::Palette colors_{};
+    HBRUSH panelBrush_ = nullptr, inputBrush_ = nullptr;
+    bool dark_ = false, contrast_ = false, paletteReady_ = false, voiceFirst_ = true;
+    RECT tray_{}, graph_{}, footer_{}, sidebar_{};
+    std::array<int, 44> history_{};
+    unsigned themeTick_ = 0;
     HFONT headingFont_ = nullptr, normalFont_ = nullptr, clockFont_ = nullptr;
     State state_ = State::Idle;
     HWAVEIN device_ = nullptr;
@@ -218,6 +234,64 @@ class Recorder {
     std::array<Chunk, 8> chunks_{};
     fs::path folder_;
 
+    void refreshTheme(bool force = false) {
+        HIGHCONTRASTW hc{}; hc.cbSize=sizeof(hc);
+        const bool high = SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(hc),&hc,0) && (hc.dwFlags & HCF_HIGHCONTRASTON);
+        const bool dark = !high && (theme_ == ntk::Theme::Dark || (theme_ == ntk::Theme::System && ntk::systemDark()));
+        if (!force && paletteReady_ && dark == dark_ && high == contrast_) return;
+        dark_ = dark; contrast_ = high; paletteReady_ = true;
+        colors_ = ntk::palette(dark_,contrast_);
+        if (panelBrush_) DeleteObject(panelBrush_);
+        if (inputBrush_) DeleteObject(inputBrush_);
+        panelBrush_ = CreateSolidBrush(colors_.panel); inputBrush_ = CreateSolidBrush(colors_.inset);
+        ntk::updateCaption(window_,dark_);
+        if (themeButton_) SetWindowTextW(themeButton_,theme_ == ntk::Theme::System ? L"Theme: System" : theme_ == ntk::Theme::Light ? L"Theme: Light" : L"Theme: Dark");
+        for (HWND h=GetWindow(window_,GW_CHILD);h;h=GetWindow(h,GW_HWNDNEXT)) InvalidateRect(h,nullptr,TRUE);
+        InvalidateRect(window_,nullptr,TRUE);
+    }
+    void paintStudio(HDC dc) const {
+        RECT r{}; GetClientRect(window_,&r);
+        ntk::rectangle(dc,r,colors_.canvas);
+        if (!mini_) {
+            RECT head{0,0,r.right,64}; ntk::rectangle(dc,head,colors_.panel);
+            if (sidebar_.right > sidebar_.left) ntk::rectangle(dc,sidebar_,colors_.inset);
+        }
+        ntk::roundBox(dc,tray_,22,colors_.panel,colors_.line);
+        if (footer_.right > footer_.left) ntk::roundBox(dc,footer_,16,colors_.panel,colors_.line);
+        if (graph_.right > graph_.left) {
+            ntk::roundBox(dc,graph_,14,colors_.inset,colors_.line);
+            const int x=graph_.left+13,y=graph_.bottom-12;
+            const int stride=std::max(2,static_cast<int>((graph_.right-x-12)/history_.size()));
+            for (size_t i=0;i<history_.size();++i) {
+                const int v=history_[i];
+                const int h=std::max(2,static_cast<int>((graph_.bottom-graph_.top-26) * v / 100));
+                const int j=x+static_cast<int>(i)*stride;
+                RECT bar{j,y-h,j+std::max(1,stride-3),y};
+                ntk::rectangle(dc,bar,v>96 ? colors_.coral : v>0 ? colors_.mint : colors_.line);
+            }
+        }
+    }
+    bool drawButton(const DRAWITEMSTRUCT& d) const {
+        if (d.CtlType != ODT_BUTTON) return false;
+        const auto id=d.CtlID;
+        const bool disabled=(d.itemState&ODS_DISABLED)!=0;
+        const bool isRecord=id==Record && !disabled;
+        const bool active=!disabled && ((id==VoicePreset && voiceFirst_) || (id==Listen && listenRequested_) ||
+            (id==Settings && settingsOpen_) || (id==RecordPage && !settingsOpen_));
+        auto bg=isRecord ? colors_.coral : active ? colors_.mint : colors_.inset;
+        if (d.itemState&ODS_SELECTED) bg=colors_.line;
+        auto fg=(d.itemState&ODS_SELECTED) ? colors_.ink : isRecord ? colors_.coralInk : active ? colors_.mintInk : disabled ? colors_.muted : colors_.ink;
+        RECT r=d.rcItem;
+        ntk::rectangle(d.hDC,r,colors_.panel);
+        ntk::roundBox(d.hDC,r,10,bg,isRecord||active ? bg : colors_.line);
+        wchar_t caption[100]{}; GetWindowTextW(d.hwndItem,caption,100);
+        SetBkMode(d.hDC,TRANSPARENT); SetTextColor(d.hDC,fg);
+        const auto old=SelectObject(d.hDC,normalFont_);
+        DrawTextW(d.hDC,caption,-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
+        SelectObject(d.hDC,old);
+        if (d.itemState&ODS_FOCUS) { InflateRect(&r,-4,-4); DrawFocusRect(d.hDC,&r); }
+        return true;
+    }
     void status(const std::wstring& message) { SetWindowTextW(status_, message.c_str()); }
     void updateState() {
         const bool idle = state_ == State::Idle;
@@ -238,12 +312,15 @@ class Recorder {
     }
     void monitorUnavailable() {
         listenRequested_ = false;
-        SendMessageW(listen_,BM_SETCHECK,BST_UNCHECKED,0);
+        SetWindowTextW(listen_,L"Headphones: Off");
+        InvalidateRect(listen_,nullptr,TRUE);
         monitor_.close();
         status(L"Monitoring is unavailable on the default Windows output. Disk recording continues.");
     }
     void toggleListening() {
-        listenRequested_ = SendMessageW(listen_,BM_GETCHECK,0,0) == BST_CHECKED;
+        listenRequested_ = !listenRequested_;
+        SetWindowTextW(listen_,listenRequested_?L"Headphones: On":L"Headphones: Off");
+        InvalidateRect(listen_,nullptr,TRUE);
         if (!listenRequested_) monitor_.close();
         else if (state_ == State::Running && !monitor_.open(rate_)) monitorUnavailable();
     }
@@ -308,7 +385,7 @@ class Recorder {
                     peak_ = std::max(peak_, std::abs(static_cast<int>(iter->samples[i])));
                 SetWindowTextW(elapsed_, displayTime(take_.size() / 2u, rate_).c_str());
                 if (state_ == State::Running && listenRequested_
-                    && !monitor_.offer(iter->samples.data(),length/2u,monitorGain_)) monitorUnavailable();
+                    && !monitor_.offer(iter->samples.data(),length/2u,monitorGain_,voiceFirst_)) monitorUnavailable();
             }
         }
         if (state_ == State::Running || state_ == State::Paused) {
@@ -348,6 +425,7 @@ class Recorder {
             return;
         }
         state_ = State::Running; writeFailed_ = false; clipHold_ = 0;
+        history_.fill(0); peak_=0;
         SetWindowTextW(elapsed_, L"00:00:00"); updateState();
         for (auto& c : chunks_) {
             c.header = WAVEHDR{};
@@ -379,10 +457,12 @@ public:
         if (normalFont_) DeleteObject(normalFont_);
         if (headingFont_) DeleteObject(headingFont_);
         if (clockFont_) DeleteObject(clockFont_);
+        if (panelBrush_) DeleteObject(panelBrush_);
+        if (inputBrush_) DeleteObject(inputBrush_);
     }
 
     void initialize(HWND window) {
-        window_ = window;
+        window_ = window; theme_=ntk::loadTheme();
         auto root = knownFolder(FOLDERID_Music);
         if (root.empty()) root = knownFolder(FOLDERID_LocalAppData);
         if (!root.empty()) folder_ = root / L"NTK Recordings";
@@ -390,18 +470,23 @@ public:
             return CreateFontW(-height, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                 CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
         };
-        normalFont_ = font(17, FW_NORMAL); headingFont_ = font(33, FW_SEMIBOLD); clockFont_ = font(42, FW_SEMIBOLD);
-        brand_ = widget(L"STATIC", L"NTK RECORDER  /  NATIVE WINDOWS", 0);
+        normalFont_ = font(16, FW_NORMAL); headingFont_ = font(33, FW_SEMIBOLD); clockFont_ = font(51, FW_SEMIBOLD);
+        brand_ = widget(L"STATIC", L"NTK RECORDER   /   CHURCH AUDIO WORKSPACE", 0);
         title_ = widget(L"STATIC", L"Ready for the service.", 0, 0, headingFont_);
-        subtitle_ = widget(L"STATIC", L"Record a microphone or line input directly to a WAV.", 0);
+        subtitle_ = widget(L"STATIC", L"Record your church feed. Use headphones to check what comes in.", 0);
         stateLabel_ = widget(L"STATIC", L"STANDBY", 0);
         elapsed_ = widget(L"STATIC", L"00:00:00", 0, 0, clockFont_);
-        record_ = widget(L"BUTTON", L"Record", WS_TABSTOP | BS_DEFPUSHBUTTON, Record);
-        pause_ = widget(L"BUTTON", L"Pause", WS_TABSTOP | BS_PUSHBUTTON, Pause);
-        stop_ = widget(L"BUTTON", L"Stop and save", WS_TABSTOP | BS_PUSHBUTTON, Stop);
-        settings_ = widget(L"BUTTON", L"Settings", WS_TABSTOP | BS_PUSHBUTTON, Settings);
-        miniButton_ = widget(L"BUTTON", L"Mini mode", WS_TABSTOP | BS_PUSHBUTTON, Mini);
-        folderButton_ = widget(L"BUTTON", L"Open recording folder", WS_TABSTOP | BS_PUSHBUTTON, OpenFolder);
+        record_ = widget(L"BUTTON", L"Record", WS_TABSTOP | BS_OWNERDRAW, Record);
+        pause_ = widget(L"BUTTON", L"Pause", WS_TABSTOP | BS_OWNERDRAW, Pause);
+        stop_ = widget(L"BUTTON", L"Stop and save", WS_TABSTOP | BS_OWNERDRAW, Stop);
+        settings_ = widget(L"BUTTON", L"Settings", WS_TABSTOP | BS_OWNERDRAW, Settings);
+        miniButton_ = widget(L"BUTTON", L"Mini mode", WS_TABSTOP | BS_OWNERDRAW, Mini);
+        folderButton_ = widget(L"BUTTON", L"Open recording folder", WS_TABSTOP | BS_OWNERDRAW, OpenFolder);
+        recordPage_ = widget(L"BUTTON", L"01   Record", WS_TABSTOP | BS_OWNERDRAW, RecordPage);
+        themeButton_ = widget(L"BUTTON", L"Theme: System", WS_TABSTOP | BS_OWNERDRAW, ThemeSelector);
+        voiceButton_ = widget(L"BUTTON", L"Voice First: On", WS_TABSTOP | BS_OWNERDRAW, VoicePreset);
+        visualLabel_ = widget(L"STATIC", L"INPUT LEVEL HISTORY", SS_LEFT);
+        formatLabel_ = widget(L"STATIC", L"WAV   /   ORIGINAL", SS_RIGHT);
         label_ = widget(L"STATIC", L"Take name", 0);
         name_ = widget(L"EDIT", L"Voice take", WS_TABSTOP | ES_AUTOHSCROLL, 0, nullptr, WS_EX_CLIENTEDGE);
         SendMessageW(name_, EM_SETLIMITTEXT, 80, 0);
@@ -415,8 +500,8 @@ public:
             if (option>=0) SendMessageW(input_,CB_SETITEMDATA,option,static_cast<LPARAM>(i));
         }
         SendMessageW(input_,CB_SETCURSEL,0,0);
-        listen_ = widget(L"BUTTON", L"Listen while recording", WS_TABSTOP | BS_AUTOCHECKBOX, Listen);
-        warning_ = widget(L"STATIC", L"Use headphones to avoid feedback. Output: Windows default.", SS_LEFT);
+        listen_ = widget(L"BUTTON", L"Headphones: Off", WS_TABSTOP | BS_OWNERDRAW, Listen);
+        warning_ = widget(L"STATIC", L"Use headphones. Voice First changes listening only.", SS_LEFT);
         gainLabel_ = widget(L"STATIC", L"Headphone volume 35%", SS_LEFT);
         gain_ = widget(TRACKBAR_CLASSW,L"",WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,MonitorLevel);
         SendMessageW(gain_,TBM_SETRANGE,TRUE,MAKELPARAM(0,100));
@@ -430,6 +515,7 @@ public:
         SendMessageW(meter_, PBM_SETRANGE, 0, MAKELPARAM(0,100));
         status_ = widget(L"STATIC", L"Ready. Click Record to start.", SS_LEFT);
         folderLabel_ = widget(L"STATIC", folder_.empty() ? L"No writable recording folder was found." : folder_.c_str(), SS_LEFT);
+        refreshTheme(true);
         SetTimer(window_, 1, 120, nullptr);
         layout();
         updateState();
@@ -437,31 +523,48 @@ public:
     void layout() {
         if (!elapsed_) return;
         RECT client{}; GetClientRect(window_, &client);
-        const int w = std::max(410, static_cast<int>(client.right)), pad = mini_ ? 12 : 24;
-        auto move = [](HWND h,int x,int y,int width,int height) { if (h) MoveWindow(h,x,y,width,height,TRUE); };
-        auto show = [](HWND h,bool visible) { ShowWindow(h, visible ? SW_SHOW : SW_HIDE); };
-        for (auto h : {brand_,title_,subtitle_,folderLabel_,folderButton_,settings_}) show(h,!mini_);
-        for (auto h : {label_, name_, inputLabel_, input_}) show(h,!mini_&&settingsOpen_);
-        move(brand_,pad,18,w-2*pad,24); move(title_,pad,51,w-2*pad,48); move(subtitle_,pad,104,w-2*pad,26);
-        const int base = mini_ ? 6 : 152;
-        move(stateLabel_,pad,base,w-2*pad,22); move(elapsed_,pad,base+25,w-2*pad,60);
-        move(record_,pad,base+89,87,35); move(pause_,pad+95,base+89,83,35);
-        move(stop_,pad+186,base+89,111,35); move(miniButton_,mini_?pad+305:w-pad-94,mini_?base+89:17,93,35);
-        move(meter_,pad,base+130,w-2*pad,13);
-        move(recordingLabel_,pad,base+151,169,25);
-        move(recordingGainWidget_,pad+176,base+149,w-2*pad-286,29);
-        move(clippingLabel_,w-pad-105,base+151,105,24);
-        move(listen_,pad,base+189,170,25);
-        move(gainLabel_,pad+175,base+190,174,25);
-        move(gain_,pad+349,base+188,w-2*pad-349,28);
-        move(warning_,pad,base+219,w-2*pad,42);
-        move(status_,pad,base+262,w-2*pad,45);
-        if (!mini_) {
-            move(settings_,w-pad-185,17,82,35); move(folderLabel_,pad,base+306,w-2*pad,30);
-            move(folderButton_,pad,base+339,181,34);
-            move(label_,pad,base+384,100,24); move(name_,pad+109,base+382,std::min(365,w-2*pad-109),29);
-            move(inputLabel_,pad,base+425,100,24); move(input_,pad+109,base+422,std::min(365,w-2*pad-109),180);
+        const int w=std::max(480,static_cast<int>(client.right));
+        auto move=[](HWND h,int x,int y,int dx,int dy){if(h) MoveWindow(h,x,y,std::max(1,dx),dy,TRUE);};
+        auto show=[](HWND h,bool visible){if(h) ShowWindow(h,visible?SW_SHOW:SW_HIDE);};
+        const bool wide=!mini_ && w>=790;
+        const bool showSettings=!mini_&&settingsOpen_;
+        const int left=wide?188:24, pad=mini_?14:left+16, right=w-(mini_?14:24);
+        const int full=right-pad;
+        sidebar_=wide?RECT{0,64,164,client.bottom}:RECT{};
+        tray_=mini_?RECT{7,7,w-7,275}:RECT{left,153,w-19,516};
+        graph_=mini_?RECT{}:RECT{pad,268,right,383};
+        footer_=mini_?RECT{}:RECT{left,529,w-19,showSettings?706:640};
+        for (auto h:{brand_,title_,subtitle_,folderLabel_,folderButton_,settings_,visualLabel_,formatLabel_}) show(h,!mini_);
+        show(recordPage_,wide);
+        for(auto h:{label_,name_,inputLabel_,input_,themeButton_}) show(h,showSettings);
+        show(meter_,mini_); show(warning_,!mini_);
+        move(brand_,24,20,w-190,27); move(miniButton_,mini_?right-101:w-135,mini_?82:14,101,38);
+        move(settings_,wide?12:w-248,wide?130:14,101,38);move(recordPage_,12,80,140,38);
+        move(title_,left,77,w-left-24,50); move(subtitle_,left,124,w-left-24,25);
+        int top=mini_?17:169;
+        move(stateLabel_,pad,top,full-134,23); move(elapsed_,pad,top+26,full-105,62);
+        move(formatLabel_,right-180,top,180,22);
+        int buttons=mini_?82:top+48;
+        int btnX=mini_?pad:right-309;
+        move(record_,btnX,buttons,91,38);move(pause_,btnX+99,buttons,80,38);move(stop_,btnX+187,buttons,117,38);
+        if(!mini_) move(visualLabel_,pad,246,full,22);
+        else move(meter_,pad,126,full,12);
+        const int gains=mini_?149:394;
+        move(recordingLabel_,pad,gains,162,22); move(recordingGainWidget_,pad+164,gains-2,full-248,26);
+        move(clippingLabel_,right-81,gains,81,22);
+        move(gainLabel_,pad,gains+33,162,22);move(gain_,pad+164,gains+30,full-164,28);
+        move(listen_,pad,gains+64,142,34);move(voiceButton_,pad+153,gains+64,145,34);
+        move(warning_,pad+310,gains+64,full-310,39);
+        move(status_,pad,mini_?251:544,full,42);
+        if(!mini_) {
+            move(folderLabel_,pad,600,full-181,31); move(folderButton_,right-179,590,179,38);
+            if(showSettings) {
+                move(label_,pad,642,83,22);move(name_,pad+88,636,full/2-98,30);
+                move(inputLabel_,pad,674,83,23);move(input_,pad+88,669,full/2-98,168);
+                move(themeButton_,right-177,647,177,37);
+            }
         }
+        InvalidateRect(window_,nullptr,TRUE);
     }
     void command(int id) {
         switch (id) {
@@ -469,6 +572,15 @@ public:
         case Stop: stop(); break;
         case Pause: pause(); break;
         case Listen: toggleListening(); break;
+        case VoicePreset:
+            voiceFirst_ = !voiceFirst_;
+            SetWindowTextW(voiceButton_,voiceFirst_ ? L"Voice First: On" : L"Voice First: Off");
+            InvalidateRect(voiceButton_,nullptr,TRUE);
+            break;
+        case ThemeSelector:
+            theme_=static_cast<ntk::Theme>((static_cast<DWORD>(theme_)+1)%3);
+            ntk::saveTheme(theme_); refreshTheme(true); break;
+        case RecordPage: settingsOpen_=false; layout(); break;
         case Settings:
             settingsOpen_ = !settingsOpen_;
             layout();
@@ -485,7 +597,7 @@ public:
             mini_ = !mini_;
             if (mini_) {
                 GetWindowRect(window_, &restore_);
-                SetWindowPos(window_, HWND_TOPMOST, restore_.left, restore_.top, 540, 370, SWP_SHOWWINDOW);
+                SetWindowPos(window_, HWND_TOPMOST, restore_.left, restore_.top, 540, 335, SWP_SHOWWINDOW);
                 SetWindowTextW(miniButton_, L"Expand"); SetWindowTextW(window_, L"NTK Recorder \x00b7 Mini");
             } else {
                 SetWindowPos(window_,HWND_NOTOPMOST,restore_.left,restore_.top,restore_.right-restore_.left,
@@ -499,9 +611,29 @@ public:
     LRESULT message(UINT msg, WPARAM w, LPARAM l) {
         switch (msg) {
         case WM_SIZE: layout(); return 0;
+        case WM_SETTINGCHANGE:
+        case WM_SYSCOLORCHANGE: refreshTheme(true); return 0;
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{}; const auto dc=BeginPaint(window_,&ps); paintStudio(dc); EndPaint(window_,&ps); return 0;
+        }
+        case WM_DRAWITEM: return drawButton(*reinterpret_cast<DRAWITEMSTRUCT*>(l)) ? TRUE : FALSE;
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX: {
+            const auto dc=reinterpret_cast<HDC>(w);
+            const auto ctrl=reinterpret_cast<HWND>(l);
+            const auto color=ctrl==clippingLabel_ ? colors_.coral : ctrl==stateLabel_ ? colors_.mint :
+                ctrl==formatLabel_ || ctrl==warning_ || ctrl==visualLabel_ ? colors_.muted : colors_.ink;
+            SetTextColor(dc,color);
+            const bool field=msg!=WM_CTLCOLORSTATIC || ctrl==name_ || ctrl==input_;
+            SetBkColor(dc,field?colors_.inset:colors_.panel);
+            if(!field) SetBkMode(dc,TRANSPARENT);
+            return reinterpret_cast<LRESULT>(field?inputBrush_:GetStockObject(NULL_BRUSH));
+        }
         case WM_GETMINMAXINFO: {
             auto* minmax = reinterpret_cast<MINMAXINFO*>(l);
-            minmax->ptMinTrackSize = mini_ ? POINT{490,349} : POINT{620,675};
+            minmax->ptMinTrackSize = mini_ ? POINT{510,325} : POINT{640,750};
             return 0;
         }
         case WM_COMMAND: if (HIWORD(w) == BN_CLICKED) command(LOWORD(w)); return 0;
@@ -513,7 +645,11 @@ public:
         case WM_TIMER: {
             const auto value = static_cast<int>((peak_ * 100.0) / 32768.0);
             SendMessageW(meter_,PBM_SETPOS,value,0);
-            peak_ = peak_ * 2 / 3;
+            std::move(history_.begin()+1,history_.end(),history_.begin());
+            history_.back()=std::clamp(value,0,100);
+            if (!mini_) InvalidateRect(window_,&graph_,FALSE);
+            peak_ = 0;
+            if (++themeTick_ >= 12) { themeTick_=0; if (theme_ == ntk::Theme::System) refreshTheme(); }
             SetWindowTextW(clippingLabel_,clipHold_ ? L"CLIPPING" : L"");
             if (clipHold_) --clipHold_;
             if (state_ == State::Ending) finishIfReady();
@@ -568,7 +704,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show) {
     cls.hbrBackground=reinterpret_cast<HBRUSH>(COLOR_WINDOW+1);
     if (!RegisterClassW(&cls)) return 1;
     auto window=CreateWindowExW(0,ClassName,L"NTK Recorder Native",WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT,CW_USEDEFAULT,760,725,nullptr,nullptr,instance,&app);
+        CW_USEDEFAULT,CW_USEDEFAULT,920,790,nullptr,nullptr,instance,&app);
     if (!window) return 2;
     ShowWindow(window,show); UpdateWindow(window);
     MSG message{};

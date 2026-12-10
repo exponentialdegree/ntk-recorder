@@ -50,3 +50,17 @@ simulate a physical microphone, USB audio interface, headphones or timing throug
 the device drivers. Before any wider release, record a real one-minute hardware
 take, listen through headphones, confirm monitor volume does not affect the WAV,
 then test pause/resume, Mini movement and close while recording.
+
+## Studio refresh
+
+The large timer, signal history, mint/coral accents and smaller Mini view bring the
+approved web studio design into native Win32. Input history shows measured peaks,
+not a simulated spectrum. Settings holds Theme (System → Light → Dark), take name
+and input. System is the default and follows Windows app appearance; high contrast
+uses Windows colors. The chosen theme stays on the current PC.
+
+Voice First is on by default for **headphone monitoring**; headphones are off
+until requested. It applies a rumble filter, gentle speech presence and peak
+control to the listening copy, never the saved PCM. The Recording level slider
+still sets the saved WAV gain. Voice First is not source or speaker separation.
+The studio refresh continues to record WAV; format options are forthcoming.
