@@ -1,0 +1,79 @@
+name: Prepare verified native Recorder portable release
+on:
+  push:
+    branches: [windows-desktop-release]
+    paths: [.github/workflows/promote-native-recorder.yml]
+permissions: {}
+concurrency:
+  group: ntk-native-portable-release
+  cancel-in-progress: false
+jobs:
+  verify-and-stage:
+    if: github.repository == 'exponentialdegree/ntk-recorder' && github.actor == 'exponentialdegree'
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: exponentialdegree/ntk-recorder
+      BUILD_RUN: '48479499409'
+      TESTED_SHA: 57be736cb5f0c9b45475c7966419b57692a719c1
+      ARTIFACT_ID: '16370440142'
+      ARCHIVE_SHA: f109c0423a052588a5e2623214d3ac9d38dde82ffd4a40a3910080983519708a
+      ARTIFACT_Recorder: NTK-Recorder-Native-Windows-x64
+      SETUP: NTK-Recorder-Native-Windows-x64.exe
+      RELEASE_TAG: v0.1.0-native-portable.2
+    steps:
+      - name: Verify the successful run and original Windows archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/$BUILD_RUN" > run.json
+          jq -e --arg sha "$TESTED_SHA" --arg repo "$GH_REPO" '.status == "completed" and .conclusion == "success" and .head_sha == $sha and .head_repository.full_name == $repo and .head_branch == "windows-desktop-release" and .event == "push"' run.json >/dev/null
+          gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID" > artifact.json
+          jq -e --arg sha "$TESTED_SHA" --arg digest "sha256:$ARCHIVE_SHA" --argjson run "$BUILD_RUN" --arg name "$ARTIFACT_Recorder" '.name == $name and .expired == false and .digest == $digest and .workflow_run.id == $run and .workflow_run.head_sha == $sha' artifact.json >/dev/null
+          curl --fail --silent --show-error --location --max-time 350 --proto '=https' --proto-redir '=https' -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID/zip" -o windows-artifact.zip
+          printf '%s  %s\n' "$ARCHIVE_SHA" windows-artifact.zip | sha256sum -c
+          python3 - <<'PYVERIFY'
+          import hashlib, os, pathlib, re, struct, zipfile
+          with zipfile.ZipFile('windows-artifact.zip') as z:
+              names = [x for x in z.infolist() if not x.is_dir()]
+              setup = [x for x in names if pathlib.PurePosixPath(x.filename).name == 'NTK Recorder Native.exe']
+              sums = [x for x in names if x.filename.lower().endswith(('.sha256', 'sha256sums.txt'))]
+              assert len(names) == 2 and len(setup) == len(sums) == 1
+              assert 50_000 < setup[0].file_size < 10_000_000 and sums[0].file_size < 1024
+              expected = z.read(sums[0]).decode('utf-8-sig').split()[0].lower()
+              assert re.fullmatch(r'[a-f0-9]{64}', expected)
+              h = hashlib.sha256()
+              path = pathlib.Path(os.environ['SETUP'])
+              with z.open(setup[0]) as f, path.open('xb') as out:
+                  for part in iter(lambda: f.read(1024 * 1024), b''):
+                      h.update(part)
+                      out.write(part)
+              assert h.hexdigest() == expected
+              with path.open('rb') as f:
+                  assert f.read(2) == b'MZ'
+                  f.seek(0x3c)
+                  f.seek(struct.unpack('<I', f.read(4))[0])
+                  assert f.read(4) == b'PE\x00\x00' and struct.unpack('<H', f.read(2))[0] == 0x8664
+              pathlib.Path('SHA256SUMS.txt').write_text(f'{expected}  {path.name}\n', encoding='ascii')
+          PYVERIFY
+      - name: Stage the verified portable EXE and checksum as a draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release already exists; never overwrite it." >&2
+            exit 1
+          fi
+          cat > release-notes.md <<'NOTES'
+          Download **NTK-Recorder-Native-Windows-x64.exe** and double-click it. No setup, ZIP extraction, browser, local web server or developer tools. Intended for 64-bit Windows 10/11.
+          
+          Windows standalone launch and close, System/Light/Dark theme selection, Voice First controls, and compact/full switching passed. A synthetic recording wrote the expected WAV to disk. Voice First affects monitoring, not the saved audio. This native preview supports WAV, not MP3 or the older mixer's full feature set. Physical microphone, Line In, headphones, and Mini dragging remain untested.
+          
+          This is an unsigned preview. Windows may show an unrecognized-app warning. Do not run it if you cannot verify the source or if your device policy blocks it. The attached checksum lets you compare your download with the verified file.
+          NOTES
+          gh release create "$RELEASE_TAG" "$SETUP" SHA256SUMS.txt --repo "$GH_REPO" --target "$TESTED_SHA" --draft --prerelease --title 'NTK Recorder Native | Windows portable preview 2' --notes-file release-notes.md
+

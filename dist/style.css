@@ -40,3 +40,6 @@ input:not([type=checkbox],[type=radio],[type=range]),select{min-width:0;backgrou
 .float-fill{height:100%;width:0;background:linear-gradient(90deg,#79cfab 52%,#f1cb87 83%,#ff9b83)}
 .float-db{min-width:44px;text-align:right}
 .float-status{font-size:11px;color:var(--muted);line-height:1.2;margin:0;overflow-wrap:anywhere}
+
+/* Tauri shrinks the existing window: one AudioContext, no duplicate take. */
+[data-recorder-desktop] .shell[data-mini-mode=native]{position:relative;left:auto!important;top:auto!important;max-width:none;width:calc(100% - 12px);margin:6px auto}

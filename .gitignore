@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.desktop-build/
+src-tauri/target/
+src-tauri/binaries/*.exe

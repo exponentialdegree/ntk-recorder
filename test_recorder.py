@@ -96,4 +96,53 @@ class RecorderTests(unittest.TestCase):
                 self.assertEqual(request('POST','/api/finish',json.dumps({'id':take['id']}),h)[0],200)
             finally:
                 c.close();svr.shutdown();loop.join()
+    def test_desktop_engine_lifeline_and_private_endpoint(self):
+        import subprocess,sys
+        from urllib.parse import urlsplit
+
+        process=subprocess.Popen(
+            [sys.executable,str(Path(__file__).with_name('recorder.py')),'--desktop','--port','0','--folder',str(self.p)],
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True
+        )
+        try:
+            banner=process.stdout.readline().strip()
+            self.assertTrue(banner.startswith('NTK_RECORDER_READY '),banner)
+            endpoint=urlsplit(banner.split(' ',1)[1])
+            self.assertEqual(endpoint.hostname,'127.0.0.1')
+            self.assertEqual(len(endpoint.path),50)
+            connection=http.client.HTTPConnection(endpoint.netloc,timeout=3)
+            def request(method,path,body=None,headers=None):
+                connection.request(method,path,body,headers or {})
+                response=connection.getresponse()
+                return response.status,response.read()
+            try:
+                self.assertEqual(request('GET','/api/status')[0],403)
+                self.assertEqual(request('GET',endpoint.path+'../recorder.py')[0],404)
+                self.assertIn(b'Ready for the service.',request('GET',endpoint.path)[1])
+                self.assertIn(b'desktopShell',request('GET',endpoint.path+'app.js')[1])
+                status,raw=request('GET',endpoint.path+'api/status')
+                self.assertEqual(status,200)
+                token=json.loads(raw)['token']
+                body=json.dumps(dict(title='Windows Installer Test',rate=48000))
+                headers={'Content-Type':'application/json','Origin':'http://'+endpoint.netloc,'X-Recorder-Token':token}
+                self.assertEqual(request('POST',endpoint.path+'api/start',body,{**headers,'Origin':'https://example.test'})[0],403)
+                status,raw=request('POST',endpoint.path+'api/start',body,headers)
+                self.assertEqual(status,200)
+                take=json.loads(raw)
+                chunk=b'\x11\x22'*4800
+                headers.update({'Content-Type':'application/octet-stream','X-Recorder-Sequence':'0','X-Recorder-Id':take['id']})
+                self.assertEqual(request('POST',endpoint.path+'api/chunk',chunk,headers)[0],200)
+                process.stdin.close()
+                self.assertEqual(process.wait(timeout=5),0)
+                with wave.open(str(self.p/take['file']),'rb') as recorded:
+                    self.assertEqual(recorded.readframes(4800),chunk)
+            finally:
+                connection.close()
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            for stream in (process.stdin,process.stdout,process.stderr):
+                stream.close()
+
 if __name__=='__main__':unittest.main()

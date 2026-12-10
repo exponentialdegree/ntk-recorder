@@ -7,7 +7,7 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
-import hmac,json,os,re,secrets,shutil,struct,subprocess,threading,webbrowser
+import hmac,json,os,re,secrets,shutil,struct,subprocess,sys,threading,webbrowser
 
 ROOT=Path(__file__).resolve().parent
 ASSETS={"","index.html","style.css","app.js","pcm.js","demo.wav","favicon.svg"}
@@ -16,10 +16,25 @@ MAX_CHUNK=192_000
 ENCODERS={'mp3':('libmp3lame','.mp3'),'aac':('aac','.m4a'),'ogg':('libvorbis','.ogg'),'flac':('flac','.flac')}
 BITRATES={64,96,128,160,192,224,256,320}
 
+def no_console():
+    return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+
+
+def desktop_ffmpeg():
+    # Do not search the working directory or import an unverified binary into the installer.
+    if not getattr(sys, "frozen", False): return None
+    local=Path(sys.executable).resolve().parent/'ffmpeg.exe'
+    if local.is_file(): return str(local)
+    for folder in os.environ.get('PATH','').split(os.pathsep):
+        path=Path(folder)
+        if path.is_absolute() and (path/'ffmpeg.exe').is_file(): return str(path/'ffmpeg.exe')
+    return None
+
+
 def formats_for(ffmpeg):
     if not ffmpeg: return ('wav',)
     try:
-        res=subprocess.run([ffmpeg,'-hide_banner','-encoders'],capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=8,check=True)
+        res=subprocess.run([ffmpeg,'-hide_banner','-encoders'],capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=8,check=True,**no_console())
         audio={parts[1] for line in res.stdout.splitlines() if len(parts:=line.split())>=2 and len(parts[0])==6 and parts[0].startswith('A') and parts[1]!='='}
         return ('wav',*(name for name,(codec,_) in ENCODERS.items() if codec in audio))
     except (OSError, subprocess.SubprocessError):
@@ -30,17 +45,18 @@ def header(rate,size):
     return struct.pack('<4sI4s4sIHHIIHH4sI',b'RIFF',36+size,b'WAVE',b'fmt ',16,1,1,rate,rate*2,2,16,b'data',size)
 
 class Recorder:
-    def __init__(self,folder):
+    def __init__(self,folder,desktop=False):
         self.folder=folder.resolve()
         self.folder.mkdir(parents=True,exist_ok=True)
         self.lock=threading.Lock()
         self.active=None
         self.token=secrets.token_urlsafe(24)
-        self.ffmpeg=shutil.which('ffmpeg')
+        self.ffmpeg=desktop_ffmpeg() if desktop else shutil.which('ffmpeg')
         self.formats=formats_for(self.ffmpeg)
         self.jobs=OrderedDict()
         self.encoder=ThreadPoolExecutor(max_workers=1,thread_name_prefix='audio-export')
         self.format='wav'
+        self.stop_exports=threading.Event()
         self.bitrate=128
 
     def start(self,title,rate,fmt='wav',bitrate=128):
@@ -113,7 +129,15 @@ class Recorder:
         if fmt=='aac': args+=['-b:a','128k']
         if fmt=='ogg': args+=['-q:a','5']
         try:
-            subprocess.run([*args,str(temp)],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=3600,check=True)
+            with subprocess.Popen([*args,str(temp)],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,**no_console()) as process:
+                elapsed=0.0
+                while process.poll() is None:
+                    if self.stop_exports.wait(.2) or elapsed>=3600:
+                        process.kill()
+                        process.wait()
+                        raise OSError('Export stopped; the original WAV was kept.')
+                    elapsed+=.2
+                if process.returncode: raise OSError('Export failed; the original WAV was kept.')
             if temp.stat().st_size<=0: raise OSError('Empty encoding result.')
             if output.exists(): raise FileExistsError()
             temp.rename(output)
@@ -161,16 +185,26 @@ class Handler(SimpleHTTPRequestHandler):
             valid &= bool(origin) and hmac.compare_digest(self.headers.get('X-Recorder-Token','').encode(),self.server.rec.token.encode())
         if not valid: self.reply(403,dict(error='Only the local recorder window can access this service.'))
         return valid
+    def route(self):
+        path=urlsplit(self.path).path
+        prefix=getattr(self.server,'desktop_prefix',None)
+        if prefix and not path.startswith(prefix):
+            self.reply(403,dict(error='Open the recorder from the Windows app.'))
+            return None
+        return '/'+path[len(prefix):] if prefix else path
     def do_GET(self):
         if not self.allowed(): return
-        path=urlsplit(self.path).path
+        path=self.route()
+        if path is None: return
         if path=='/api/status': return self.reply(200,self.server.rec.state())
         if path[1:] not in ASSETS: return self.reply(404,dict(error='Not found.'))
+        self.path=path
         return super().do_HEAD() if self.command=='HEAD' else super().do_GET()
     do_HEAD=do_GET
     def do_POST(self):
         if not self.allowed(True): return
-        path=urlsplit(self.path).path
+        path=self.route()
+        if path is None: return
         paths={'/api/start','/api/chunk','/api/finish','/api/recover','/api/export-status'}
         if path not in paths: return self.reply(404,dict(error='Not found.'))
         try:
@@ -203,13 +237,27 @@ def main():
     p.add_argument("--strictPort",action="store_true",help=argparse_suppressed)
     p.add_argument('--folder',type=Path,default=Path.home()/'Music'/'NTK Recordings')
     p.add_argument('--open',action='store_true')
+    p.add_argument('--desktop',action='store_true',help=argparse_suppressed)
     a=p.parse_args()
+    if a.desktop and (a.port!=0 or a.open or a.preview_port): p.error('Desktop requires a private ephemeral port.')
     with ThreadingHTTPServer(('127.0.0.1',a.port),partial(Handler,directory=str(ROOT/'dist'))) as s:
-        s.rec=Recorder(a.folder)
+        s.rec=Recorder(a.folder,desktop=a.desktop)
         s.preview_port=a.preview_port
-        url=f'http://127.0.0.1:{s.server_port}/'
-        print(f'NTK Recorder: {url}\nWriting WAV files to: {s.rec.folder}',flush=True)
-        if a.open: webbrowser.open(url)
+        s.desktop_prefix='/'+secrets.token_hex(24)+'/' if a.desktop else None
+        url=f'http://127.0.0.1:{s.server_port}'+(s.desktop_prefix or '/')
+        if a.desktop:
+            print('NTK_RECORDER_READY '+url,flush=True)
+            def stop_when_parent_closes():
+                try: sys.stdin.buffer.read(1)
+                finally: s.shutdown()
+            threading.Thread(target=stop_when_parent_closes,daemon=True,name='desktop-parent-watch').start()
+        else:
+            print(f'NTK Recorder: {url}\nWriting WAV files to: {s.rec.folder}',flush=True)
+            if a.open: webbrowser.open(url)
         try: s.serve_forever()
         except KeyboardInterrupt: pass
+        finally:
+            s.rec.stop_exports.set()
+            try: s.rec.finish()
+            finally: s.rec.encoder.shutdown(wait=True,cancel_futures=True)
 if __name__=='__main__': main()

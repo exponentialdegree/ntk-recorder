@@ -1,0 +1,44 @@
+name: Windows Recorder optional formats
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [windows-desktop-release]
+    paths:
+      - .github/workflows/windows-recorder-optional-formats.yml
+      - native-windows/build-vorbis.ps1
+      - native-windows/aac_export.hpp
+      - native-windows/aac_export_test.cpp
+      - native-windows/ogg_export.hpp
+      - native-windows/ogg_export_test.cpp
+      - native-windows/smoke-formats.ps1
+
+permissions:
+  contents: read
+
+jobs:
+  optional-codecs:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    env:
+      NTK_EXTRA_FORMATS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: 'x64'
+      - name: Build and independently verify AAC, Ogg and MP3
+        shell: cmd
+        run: native-windows\build.cmd
+      - name: Verify the portable window and cleanup workflow
+        shell: pwsh
+        run: ./native-windows/smoke-windows.ps1
+      - name: Upload tested portable EXE and SHA256
+        uses: actions/upload-artifact@v4
+        with:
+          name: NTK-Recorder-Native-Optional-Formats-Windows-x64
+          path: |
+            native-windows/build/NTK Recorder Native.exe
+            native-windows/build/NTK Recorder Native.exe.sha256
+          if-no-files-found: error
