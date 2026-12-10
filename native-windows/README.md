@@ -1,0 +1,52 @@
+# NTK Recorder Native for Windows
+
+This is the first native vertical slice, separate from the tested Windows installer
+preview. The current native source uses a real Win32 window and Windows Multimedia
+(WinMM) devices. It does not start a browser, use WebView2, accept HTTP requests,
+start a server, or use localhost/IP for its window, recording or monitoring.
+No Python, Rust, Node or FFmpeg runtime is needed by this executable.
+
+## First-run workflow
+
+1. Run **NTK Recorder Native.exe** directly on Windows x64. No installation or
+   elevated permissions are required. Only use a verified file; unsigned preview
+   builds may show an unknown-publisher warning.
+2. Open **Settings** and choose an input: Windows default, USB microphone,
+   audio interface or Line In if the device appears. Change **Take name** if
+   useful or leave **Voice take**. Each recording adds a timestamp and unique ID.
+3. **Record**, **Pause/Resume**, then **Stop and save**. Use **Open recording
+   folder** to see the WAV. The default is **Music → NTK Recordings** on the
+   current user's Windows profile, with a local application-data fallback.
+4. **Recording level** controls the sound written to the WAV, not the Windows mic's
+   system volume. It starts at **100%**. Watch the meter and lower the level if
+   **CLIPPING** appears. If it still clips, turn down the mic or audio interface.
+5. To hear the input while recording, connect **headphones** and turn on
+   **Listen while recording**, which is off by default. **Headphone volume**
+   changes only the copy played to the Windows default output. It follows the
+   recording level but never changes the file. The app drops stale monitoring
+   packets instead of slowing recording. Pause/stop turns off playback; resume
+   starts it if the checkbox is still selected. Audio hardware adds latency.
+6. **Mini mode** makes the same real window always-on-top. Drag the title bar
+   to move it. **Expand** restores the prior window. The recording stays active.
+
+This slice writes mono 16-bit PCM WAV at 48 kHz where supported or 44.1 kHz.
+The selected input, at the chosen recording level, is recorded: there is no digital mix, driver loopback,
+multi-track separation or compressed-output parity yet. To avoid feedback, do
+not monitor a mic into speakers feeding that same mic. If the output cannot
+start or fails while playing, the app disables monitoring and continues writing
+the WAV. The original WebView2 installer remains separate and unchanged.
+
+## Build and verification
+
+On Windows x64 with Visual Studio 2022 and its C++ desktop development workload,
+run `native-windows\build.cmd`. It tests the PCM/WAV header, Take name and
+separate recording and headphone gain, then static-links the app's C++ runtime into the GUI binary.
+The only file to run is `native-windows\build\NTK Recorder Native.exe`.
+
+The **Windows native Recorder EXE** workflow checks the OS DLL dependencies,
+starts the actual GUI from a path with spaces containing only the EXE, closes it,
+and verifies a separate synthetic PCM-to-WAV run of that same EXE. It does not
+simulate a physical microphone, USB audio interface, headphones or timing through
+the device drivers. Before any wider release, record a real one-minute hardware
+take, listen through headphones, confirm monitor volume does not affect the WAV,
+then test pause/resume, Mini movement and close while recording.

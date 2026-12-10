@@ -1,0 +1,22 @@
+@echo off
+setlocal
+pushd "%~dp0"
+if not defined VSCMD_ARG_TGT_ARCH (
+  set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+  if not exist "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" (
+    echo Visual Studio with the Windows C++ build workload is needed to build the app.
+    exit /b 1
+  )
+  for /f "usebackq delims=" %%V in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%V\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+)
+if /I not "%VSCMD_ARG_TGT_ARCH%"=="x64" (
+  echo Run this build from the x64 MSVC toolchain.
+  exit /b 1
+)
+if not exist build mkdir build || exit /b 1
+cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /Fo"build\core_test.obj" /Fe"build\core_test.exe" core_test.cpp || exit /b 1
+build\core_test.exe || exit /b 1
+rc /nologo /fo "build\app.res" app.rc || exit /b 1
+cl /nologo /W4 /std:c++17 /permissive- /O2 /MT /EHsc /DUNICODE /D_UNICODE /Fo"build\recorder.obj" /Fe"build\NTK Recorder Native.exe" recorder.cpp build\app.res /link /MACHINE:X64 /SUBSYSTEM:WINDOWS /MANIFEST:NO || exit /b 1
+dumpbin /nologo /dependents "build\NTK Recorder Native.exe" > build\native-dependencies.txt || exit /b 1
+popd
