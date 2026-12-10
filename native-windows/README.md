@@ -72,3 +72,10 @@ very low signal levels. It reacts to the mixed input, not an isolated speaker.
 Both controls start on for the headphone copy; headphones remain off until
 requested. You can turn each control off during recording. The saved WAV
 continues to use the Recording level slider and excludes these filters.
+
+For the same cleanup in a saved file, turn on **Save cleaned copy** in
+Settings. Recorder completes the original first and then writes a new
+`-Clean.wav` beside it, using the Voice First/Hum/Auto level settings selected
+at Stop for the entire copy. The status says when that copy is ready.
+A failed conversion never replaces the original, and existing output is never
+overwritten. This option uses extra disk space and starts off.

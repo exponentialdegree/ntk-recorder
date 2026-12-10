@@ -20,6 +20,12 @@ if ($audio.Count -ne 1 -or $audio[0].Name -notmatch '^Road-Test-Session_\d{8}-\d
 }
 python -c "import wave,sys,struct; f=wave.open(sys.argv[1], 'rb'); assert f.getparams()[:4]==(1,2,48000,4800); assert f.readframes(4800)==struct.pack('<h',1234)*4800; f.close()" $audio[0].FullName
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$cleanDir = Join-Path $base 'Cleaned audio'
+$cleanRun = Start-Process -FilePath $singleExe -ArgumentList "--self-test-cleanup `"$cleanDir`"" -WorkingDirectory $base -Wait -PassThru
+if ($cleanRun.ExitCode -ne 0) { throw "Cleaned WAV test exited with $($cleanRun.ExitCode)." }
+python -c "import sys,pathlib,wave,struct; p=pathlib.Path(sys.argv[1]); raw=list(p.glob('Road-Test-Session_*.wav')); c=list(p.glob('Processed test.wav')); assert len(raw)==len(c)==1 and not list(p.glob('*.partial')); r=wave.open(str(raw[0])); w=wave.open(str(c[0])); assert r.getparams()==w.getparams(); assert r.readframes(4800)==struct.pack('<h',1234)*4800; assert w.readframes(4800)!=struct.pack('<h',1234)*4800" $cleanDir
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Write-Host 'Verified optional cleaned copy is separate and preserves the original WAV.'
 $gui = Start-Process -FilePath $singleExe -WorkingDirectory $base -PassThru
 try {
   $visible = $false
@@ -79,6 +85,8 @@ public static class RecorderStudioCheck {
   Invoke-RecorderControl 'Hum filter: Off'
   Invoke-RecorderControl 'Auto level: On'
   Invoke-RecorderControl 'Auto level: Off'
+  Invoke-RecorderControl 'Save cleaned copy: Off'
+  Invoke-RecorderControl 'Save cleaned copy: On'
   # Default on a clean runner is System. A local run may have a remembered choice.
   $themeOrder = @('Theme: System', 'Theme: Light', 'Theme: Dark')
   $initial = $themeOrder | Where-Object { [RecorderStudioCheck]::Child($window, $_) -ne [IntPtr]::Zero }

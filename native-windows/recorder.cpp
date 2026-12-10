@@ -9,10 +9,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cwchar>
 #include <filesystem>
+#include <future>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -20,6 +22,7 @@
 #include "voice_first.hpp"
 #include "studio_theme.hpp"
 #include "speech_cleanup.hpp"
+#include "cleaned_wave.hpp"
 
 #pragma comment(lib,"winmm.lib")
 #pragma comment(lib,"comctl32.lib")
@@ -33,7 +36,7 @@
 namespace fs = std::filesystem;
 using byte = uint8_t;
 constexpr wchar_t ClassName[] = L"NTKRecorderNativeWin32";
-enum IDs { Record = 101, Pause, Stop, Settings, Mini, OpenFolder, Listen, MonitorLevel, RecordingLevel, VoicePreset, ThemeSelector, RecordPage, HumFilter, AutoLevel };
+enum IDs { Record = 101, Pause, Stop, Settings, Mini, OpenFolder, Listen, MonitorLevel, RecordingLevel, VoicePreset, ThemeSelector, RecordPage, HumFilter, AutoLevel, SaveCleaned };
 
 std::wstring displayTime(uint64_t frames, unsigned rate) {
     const auto seconds = (frames / std::max(1u, rate));
@@ -216,7 +219,7 @@ class Recorder {
          inputLabel_ = nullptr, input_ = nullptr, listen_ = nullptr, gainLabel_ = nullptr, gain_ = nullptr, warning_ = nullptr,
          recordingLabel_ = nullptr, recordingGainWidget_ = nullptr, clippingLabel_ = nullptr,
          voiceButton_ = nullptr, themeButton_ = nullptr, recordPage_ = nullptr, visualLabel_ = nullptr,
-         formatLabel_ = nullptr, humButton_ = nullptr, levelButton_ = nullptr;
+         formatLabel_ = nullptr, humButton_ = nullptr, levelButton_ = nullptr, cleanedButton_ = nullptr;
     ntk::Theme theme_ = ntk::Theme::System;
     ntk::Palette colors_{};
     HBRUSH panelBrush_ = nullptr, inputBrush_ = nullptr;
@@ -224,6 +227,9 @@ class Recorder {
     RECT tray_{}, graph_{}, footer_{}, sidebar_{};
     std::array<int, 44> history_{};
     unsigned themeTick_ = 0;
+    std::future<bool> cleanFuture_;
+    bool saveCleaned_ = false;
+    fs::path cleanTarget_;
     HFONT headingFont_ = nullptr, normalFont_ = nullptr, clockFont_ = nullptr;
     State state_ = State::Idle;
     HWAVEIN device_ = nullptr;
@@ -281,7 +287,7 @@ class Recorder {
         const bool disabled=(d.itemState&ODS_DISABLED)!=0;
         const bool isRecord=id==Record && !disabled;
         const bool active=!disabled && ((id==VoicePreset && voiceFirst_) || (id==Listen && listenRequested_) ||
-            (id==Settings && settingsOpen_) || (id==RecordPage && !settingsOpen_) || (id==HumFilter && humFilter_) || (id==AutoLevel && autoLevel_));
+            (id==Settings && settingsOpen_) || (id==RecordPage && !settingsOpen_) || (id==HumFilter && humFilter_) || (id==AutoLevel && autoLevel_) || (id==SaveCleaned && saveCleaned_));
         auto bg=isRecord ? colors_.coral : active ? colors_.mint : colors_.inset;
         if (d.itemState&ODS_SELECTED) bg=colors_.line;
         auto fg=(d.itemState&ODS_SELECTED) ? colors_.ink : isRecord ? colors_.coralInk : active ? colors_.mintInk : disabled ? colors_.muted : colors_.ink;
@@ -298,7 +304,7 @@ class Recorder {
     }
     void status(const std::wstring& message) { SetWindowTextW(status_, message.c_str()); }
     void updateState() {
-        const bool idle = state_ == State::Idle;
+        const bool idle = state_ == State::Idle && !cleanFuture_.valid();
         EnableWindow(record_, idle && !folder_.empty());
         EnableWindow(name_, idle);
         EnableWindow(input_, idle);
@@ -306,7 +312,7 @@ class Recorder {
         EnableWindow(stop_, state_ == State::Running || state_ == State::Paused);
         SetWindowTextW(pause_, state_ == State::Paused ? L"Resume" : L"Pause");
         SetWindowTextW(stateLabel_, state_ == State::Running ? L"RECORDING"
-            : state_ == State::Paused ? L"PAUSED" : state_ == State::Ending ? L"SAVING" : L"STANDBY");
+            : state_ == State::Paused ? L"PAUSED" : state_ == State::Ending || cleanFuture_.valid() ? L"SAVING" : L"STANDBY");
     }
     HWND widget(const wchar_t* cls, const wchar_t* text, DWORD style, int id = 0, HFONT font = nullptr, DWORD ex = 0) {
         auto child = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 1, 1, window_,
@@ -354,8 +360,19 @@ class Recorder {
             L"No microphone audio was received. The file will be empty."
         );
         state_ = State::Idle;
+        if (safe && !writeFailed_ && take_.size() && saveCleaned_) {
+            const auto raw=take_.name();
+            cleanTarget_=raw.parent_path()/(raw.stem().wstring()+L"-Clean.wav");
+            try {
+                cleanFuture_=std::async(std::launch::async,[raw,target=cleanTarget_,rate=rate_,size=take_.size(),
+                    options=ntk::CleanupOptions{voiceFirst_,humFilter_,autoLevel_}] {
+                    try { return ntk::createCleanedWav(raw,target,rate,size,options); } catch (...) { return false; }
+                });
+                status(L"Original WAV saved. Preparing a separate cleaned copy.");
+            } catch (...) { status(L"Original WAV saved. Could not start the cleaned copy."); }
+        }
         updateState();
-        if (closeAfterStop_) DestroyWindow(window_);
+        if (closeAfterStop_ && !cleanFuture_.valid()) DestroyWindow(window_);
     }
     void stop() {
         if (!device_ || state_ == State::Ending || state_ == State::Idle) return;
@@ -405,7 +422,7 @@ class Recorder {
         finishIfReady();
     }
     void start() {
-        if (state_ != State::Idle || folder_.empty()) return;
+        if (state_ != State::Idle || cleanFuture_.valid() || folder_.empty()) return;
         MMRESULT result = MMSYSERR_BADDEVICEID;
         const auto selection=SendMessageW(input_,CB_GETCURSEL,0,0);
         const auto inputDevice=selection<=0 ? WAVE_MAPPER : static_cast<UINT>(SendMessageW(input_,CB_GETITEMDATA,selection,0));
@@ -491,6 +508,7 @@ public:
         voiceButton_ = widget(L"BUTTON", L"Voice First: On", WS_TABSTOP | BS_OWNERDRAW, VoicePreset);
         humButton_ = widget(L"BUTTON", L"Hum filter: On", WS_TABSTOP | BS_OWNERDRAW, HumFilter);
         levelButton_ = widget(L"BUTTON", L"Auto level: On", WS_TABSTOP | BS_OWNERDRAW, AutoLevel);
+        cleanedButton_ = widget(L"BUTTON", L"Save cleaned copy: Off", WS_TABSTOP | BS_OWNERDRAW, SaveCleaned);
         visualLabel_ = widget(L"STATIC", L"INPUT LEVEL HISTORY", SS_LEFT);
         formatLabel_ = widget(L"STATIC", L"WAV   /   ORIGINAL", SS_RIGHT);
         label_ = widget(L"STATIC", L"Take name", 0);
@@ -542,7 +560,7 @@ public:
         footer_=mini_?RECT{}:RECT{left,529,w-19,showSettings?706:640};
         for (auto h:{brand_,title_,subtitle_,folderLabel_,folderButton_,settings_,visualLabel_,formatLabel_}) show(h,!mini_);
         show(recordPage_,wide);
-        for(auto h:{label_,name_,inputLabel_,input_,themeButton_,humButton_,levelButton_}) show(h,showSettings);
+        for(auto h:{label_,name_,inputLabel_,input_,themeButton_,humButton_,levelButton_,cleanedButton_}) show(h,showSettings);
         show(meter_,mini_); show(warning_,!mini_);
         move(brand_,24,20,w-190,27); move(miniButton_,mini_?right-101:w-135,mini_?82:14,101,38);
         move(settings_,wide?12:w-248,wide?130:14,101,38);move(recordPage_,12,80,140,38);
@@ -565,9 +583,10 @@ public:
         if(!mini_) {
             move(folderLabel_,pad,600,full-181,31); move(folderButton_,right-179,590,179,38);
             if(showSettings) {
-                move(label_,pad,642,83,22);move(name_,pad+88,636,std::max(84,full-396),30);
+                move(label_,pad,642,83,22);move(name_,pad+88,636,std::max(75,full-419),30);
                 move(inputLabel_,pad,674,83,23);move(input_,pad+88,669,std::max(84,full-396),168);
                 move(themeButton_,right-144,635,144,30);
+                move(cleanedButton_,right-322,635,170,30);
                 move(humButton_,right-293,670,142,30);
                 move(levelButton_,right-144,670,144,30);
             }
@@ -591,6 +610,10 @@ public:
         case AutoLevel:
             autoLevel_=!autoLevel_; SetWindowTextW(levelButton_,autoLevel_?L"Auto level: On":L"Auto level: Off");
             InvalidateRect(levelButton_,nullptr,TRUE); break;
+        case SaveCleaned:
+            saveCleaned_=!saveCleaned_;
+            SetWindowTextW(cleanedButton_,saveCleaned_?L"Save cleaned copy: On":L"Save cleaned copy: Off");
+            InvalidateRect(cleanedButton_,nullptr,TRUE); break;
         case ThemeSelector:
             theme_=static_cast<ntk::Theme>((static_cast<DWORD>(theme_)+1)%3);
             ntk::saveTheme(theme_); refreshTheme(true); break;
@@ -667,10 +690,19 @@ public:
             SetWindowTextW(clippingLabel_,clipHold_ ? L"CLIPPING" : L"");
             if (clipHold_) --clipHold_;
             if (state_ == State::Ending) finishIfReady();
+            if (cleanFuture_.valid() && cleanFuture_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
+                const auto ok=cleanFuture_.get();
+                status(ok?L"Saved original WAV and "+cleanTarget_.filename().wstring():
+                    L"Could not save the cleaned copy. Your original WAV is intact.");
+                updateState();
+                if(closeAfterStop_)DestroyWindow(window_);
+            }
             return 0;
         }
         case WM_CLOSE:
-            if (state_ == State::Idle) DestroyWindow(window_);
+            if (cleanFuture_.valid()) {
+                closeAfterStop_=true; status(L"Original WAV saved. Recorder will close after the cleaned copy.");
+            } else if (state_ == State::Idle) DestroyWindow(window_);
             else { closeAfterStop_ = true; stop(); }
             return 0;
         case WM_DESTROY: KillTimer(window_,1); PostQuitMessage(0); return 0;
@@ -698,9 +730,25 @@ int selfTest(const fs::path& directory) {
     if (!f.finish()) return 5;
     return 0;
 }
+int cleanupSelfTest(const fs::path& directory) {
+    if (selfTest(directory) != 0) return 10;
+    for (const auto& entry : fs::directory_iterator(directory)) {
+        if (entry.path().extension()!=L".wav") continue;
+        const auto output=directory/L"Processed test.wav";
+        if (!ntk::createCleanedWav(entry.path(),output,48000,9600,{})) return 11;
+        if (ntk::createCleanedWav(entry.path(),output,48000,9600,{})) return 12;
+        return 0;
+    }
+    return 13;
+}
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show) {
     int argc=0;
     if (auto argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+        if (argc == 3 && std::wstring_view(argv[1]) == L"--self-test-cleanup") {
+            const fs::path folder(argv[2]);
+            LocalFree(argv);
+            try { return cleanupSelfTest(folder); } catch (...) { return 14; }
+        }
         if (argc == 3 && std::wstring_view(argv[1]) == L"--self-test") {
             const fs::path folder(argv[2]);
             LocalFree(argv);
