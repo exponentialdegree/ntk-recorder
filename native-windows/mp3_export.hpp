@@ -131,8 +131,6 @@ inline Mp3ExportResult write(const File& input, Source source, const wchar_t* te
     if (FAILED(hr)) return failure(L"Cannot open the temporary MP3", hr);
     hr = mf.createSink(stream.p, &sink.p);
     if (FAILED(hr)) return failure(L"Cannot create the Windows MP3 file writer", hr);
-    hr = mf.createWriter(sink.p, nullptr, &writer.p);
-    if (FAILED(hr)) return failure(L"Cannot open the Windows MP3 file writer", hr);
     MPEGLAYER3WAVEFORMAT mp3{};
     mp3.wfx.wFormatTag = WAVE_FORMAT_MPEGLAYER3;
     mp3.wfx.nChannels = 1;
@@ -151,10 +149,18 @@ inline Mp3ExportResult write(const File& input, Source source, const wchar_t* te
     pcm.nAvgBytesPerSec = source.rate*2;
     pcm.nBlockAlign = 2;
     pcm.wBitsPerSample = 16;
-    DWORD index = 0;
+    // MP3 sink has one pre-existing stream. AddStream would attempt to add a
+    // second stream and return MF_E_STREAMSINKS_FIXED.
+    Com<IMFStreamSink> audio;
+    Com<IMFMediaTypeHandler> media;
+    constexpr DWORD index = 0;
     if (FAILED(hr = mf.createType(&outputType.p)) ||
         FAILED(hr = mf.initType(outputType.p, &mp3.wfx, sizeof mp3)) ||
-        FAILED(hr = writer->AddStream(outputType.p, &index)) ||
+        FAILED(hr = sink.p->GetStreamSinkByIndex(index, &audio.p)) ||
+        FAILED(hr = audio->GetMediaTypeHandler(&media.p)) ||
+        FAILED(hr = media->SetCurrentMediaType(outputType.p)))
+        return failure(L"Cannot configure the existing Windows MP3 stream", hr);
+    if (FAILED(hr = mf.createWriter(sink.p, nullptr, &writer.p)) ||
         FAILED(hr = mf.createType(&inputType.p)) ||
         FAILED(hr = mf.initType(inputType.p, &pcm, sizeof pcm)) ||
         FAILED(hr = writer->SetInputMediaType(index, inputType.p, nullptr)) ||
