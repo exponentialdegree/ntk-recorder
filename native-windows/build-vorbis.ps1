@@ -19,7 +19,7 @@ foreach ($component in $components) {
     }
     if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $component.Hash) { throw "Checksum mismatch: $file" }
     Write-Host "Extracting verified codec source: $file"
-    & tar.exe -xf $archive -C $build
+    & python -c "import sys,tarfile; t=tarfile.open(sys.argv[1], 'r:xz'); t.extractall(sys.argv[2], filter='data'); t.close()" $archive $build
     if ($LASTEXITCODE) { throw "Could not extract $file" }
     $source = Join-Path $build $component.Source
     $staging = Join-Path $build "$($component.Name)-cmake"
